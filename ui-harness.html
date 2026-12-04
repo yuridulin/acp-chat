@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ru" data-vscode-theme-kind="vscode-light">
+<head>
+<meta charset="UTF-8" />
+<link rel="stylesheet" href="./dist/webview.css?v=1796383852115" />
+<style>
+  :root {
+    --vscode-font-family: "Segoe UI", system-ui, sans-serif;
+    --vscode-font-size: 13px;
+    --vscode-editor-font-family: Consolas, monospace;
+    --vscode-sideBar-background: #f3f3f3;
+    --vscode-editor-background: #ffffff;
+    --vscode-foreground: #141414;
+    --vscode-descriptionForeground: #616161;
+    --vscode-textLink-foreground: #0a66c2;
+    --vscode-list-hoverBackground: rgba(20,20,20,0.055);
+    --vscode-panel-border: rgba(20,20,20,0.13);
+    --vscode-focusBorder: #0a66c2;
+    --vscode-input-background: #ffffff;
+    --vscode-button-background: #0a66c2;
+    --vscode-button-foreground: #ffffff;
+    --vscode-errorForeground: #cf222e;
+  }
+  html,body{height:100%;margin:0}
+  #app{height:100vh}
+  #toggle{position:fixed;top:4px;right:4px;z-index:9999;font:12px sans-serif}
+</style>
+</head>
+<body data-vscode-theme-kind="vscode-light">
+<button id="toggle">theme</button>
+<div id="app"></div>
+<script>
+  window.acquireVsCodeApi = () => ({ postMessage: (m) => { window.__lastPost = m; } });
+  document.getElementById('toggle').addEventListener('click', () => {
+    const dark = document.body.getAttribute('data-vscode-theme-kind') === 'vscode-dark';
+    const kind = dark ? 'vscode-light' : 'vscode-dark';
+    document.body.setAttribute('data-vscode-theme-kind', kind);
+    document.documentElement.setAttribute('data-vscode-theme-kind', kind);
+    const set = (k,v) => document.documentElement.style.setProperty(k,v);
+    if (!dark) {
+      set('--vscode-sideBar-background','#181818'); set('--vscode-foreground','#efefef');
+      set('--vscode-descriptionForeground','#a0a0a0'); set('--vscode-panel-border','rgba(240,240,240,0.13)');
+      set('--vscode-list-hoverBackground','rgba(240,240,240,0.06)');
+    } else {
+      set('--vscode-sideBar-background','#f3f3f3'); set('--vscode-foreground','#141414');
+      set('--vscode-descriptionForeground','#616161'); set('--vscode-panel-border','rgba(20,20,20,0.13)');
+      set('--vscode-list-hoverBackground','rgba(20,20,20,0.055)');
+    }
+  });
+</script>
+<script src="./dist/webview.js?v=1796383852115"></script>
+<script>
+  const state = {
+    tabs: [{id:"c1",title:"git-branches",status:"idle"},{id:"c2",title:"Ну шо ты",status:"running"}],
+    activeId: "c1", status: "idle", draft: "",
+    context: [{kind:"file",label:"src/branches.ts",path:"D:/w/src/branches.ts"}],
+    configOptions: [{id:"mode",name:"Mode",category:"mode",currentValue:"agent",options:[{value:"agent",name:"Agent"},{value:"ask",name:"Ask"}]}],
+    models: [{modelId:"m1",name:"claude-sonnet-4-5"},{modelId:"m2",name:"gpt-5.4"}],
+    currentModelId: "m1", permissionMode: "auto",
+    items: [
+      {kind:"user",id:"u1",text:"Добавь вкладки веток в Source Control и покажи дифф",context:[{kind:"selection",label:"branches.ts:10-24"}]},
+      {kind:"thought",id:"t1",text:"Нужно добавить tree view для веток. Сначала прочитаю текущий код, потом внесу правки."},
+      {kind:"tool",id:"tc1",toolCallId:"call1",title:"Read file",toolKind:"read",status:"completed",content:[{type:"text",text:"export function register() {}"}],locations:[{path:"D:/w/src/branches.ts",line:3}],rawInput:'{"path":"src/branches.ts"}'},
+      {kind:"assistant",id:"a1",text:"Готово! Вот что сделано:\n\n- Добавил **вкладки веток**\n- Подключил `Source Control`\n\n```ts\nconst branches = await git.branches();\nrender(branches);\n```\n\nПодробнее в [docs](https://example.com)."},
+      {kind:"tool",id:"tc2",toolCallId:"call2",title:"Edit file",toolKind:"edit",status:"completed",content:[{type:"diff",path:"D:/w/src/branches.ts",oldText:"const a = 1;",newText:"const a = 2;"}],locations:[{path:"D:/w/src/branches.ts",line:12}]},
+      {kind:"tool",id:"tc3",toolCallId:"call3",title:"Run tests",toolKind:"execute",status:"in_progress",content:[],locations:[],rawInput:'{"command":"npm test"}',rawOutput:"pass 27\nfail 0"},
+      {kind:"plan",id:"p1",entries:[{content:"Прочитать код",status:"completed"},{content:"Добавить вкладки",status:"in_progress"},{content:"Тесты",status:"pending"}]},
+      {kind:"question",id:"q1",question:{questionId:"qq1",source:"elicitation",title:"Стратегия",message:"Какую стратегию выбрать?",fields:[{name:"strategy",label:"Стратегия",type:"select",options:[{value:"safe",label:"Безопасная"},{value:"bold",label:"Смелая"}],required:true}],resolved:false}},
+      {kind:"notice",id:"n1",text:"Сессия восстановлена",level:"info"}
+    ]
+  };
+  setTimeout(() => window.postMessage({type:"state", state}, "*"), 60);
+</script>
+</body>
+</html>

@@ -1,0 +1,342 @@
+// ACP session: initialize/new/load/prompt plus handling of agent -> client requests.
+// This file must NOT import vscode.
+
+import { randomUUID } from "node:crypto";
+import type {
+  AgentCapabilities,
+  AuthMethod,
+  ConfigOption,
+  ContentBlock,
+  ElicitationSchema,
+  ElicitationSchemaProperty,
+  InitializeResponse,
+  PermissionOption,
+  PlanEntry,
+  PromptResponse,
+  SessionInfoResponse,
+  SessionModels,
+  SessionUpdate,
+} from "./types";
+import { PROTOCOL_VERSION } from "./types";
+import { AcpClient, JsonRpcError } from "./client";
+import { selectPermission } from "./permissions";
+import type { PermissionMode } from "./permissions";
+import type { QuestionAnswer, QuestionField } from "../webview/protocol";
+
+export interface PendingQuestion {
+  questionId: string;
+  source: "elicitation" | "cursor" | "plan";
+  title: string;
+  message?: string;
+  fields: QuestionField[];
+  allowFreeform?: boolean;
+}
+
+export interface SessionHandlers {
+  onUpdate(update: SessionUpdate): void;
+  onQuestion(q: PendingQuestion): Promise<QuestionAnswer>;
+  onNotice(text: string, level?: "info" | "error"): void;
+  onAuthRequired(methods: AuthMethod[]): void;
+  onConfig(configOptions: ConfigOption[] | null, models: SessionModels | null): void;
+  onOpenUrl(url: string): void;
+}
+
+export interface SessionOptions {
+  agentCwd: string;
+  permissionMode: PermissionMode;
+  handlers: SessionHandlers;
+  clientInfo?: { name: string; version: string };
+}
+
+const REQUEST_TIMEOUT_MS = 60_000;
+
+export class AcpSession {
+  sessionId: string | null = null;
+  agentCapabilities: AgentCapabilities | undefined;
+  authMethods: AuthMethod[] = [];
+
+  constructor(private readonly client: AcpClient, private readonly opts: SessionOptions) {
+    this.client.setRequestHandler((method, params) => this.handleAgentRequest(method, params));
+    this.client.setNotificationHandler((method, params) => {
+      if (method !== "session/update") return;
+      const update = (params as { update?: SessionUpdate } | null | undefined)?.update;
+      if (update && typeof update === "object") {
+        this.opts.handlers.onUpdate(update);
+      }
+    });
+  }
+
+  async initialize(): Promise<InitializeResponse> {
+    const response = await this.client.request<InitializeResponse>(
+      "initialize",
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          auth: { terminal: true },
+          elicitation: { form: true },
+        },
+        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.1.0" },
+        _meta: { "terminal-auth": true, parameterizedModelPicker: true },
+      },
+      REQUEST_TIMEOUT_MS
+    );
+    if (response.protocolVersion !== PROTOCOL_VERSION) {
+      throw new Error("Unsupported ACP protocol version: " + String(response.protocolVersion));
+    }
+    this.agentCapabilities = response.agentCapabilities;
+    this.authMethods = response.authMethods ?? [];
+    return response;
+  }
+
+  async newSession(): Promise<SessionInfoResponse> {
+    const response = await this.client.request<SessionInfoResponse>(
+      "session/new",
+      { cwd: this.opts.agentCwd, mcpServers: [] },
+      REQUEST_TIMEOUT_MS
+    );
+    if (response.sessionId !== undefined) {
+      this.sessionId = response.sessionId;
+    }
+    this.opts.handlers.onConfig(response.configOptions ?? null, response.models ?? null);
+    return response;
+  }
+
+  async loadSession(sessionId: string): Promise<SessionInfoResponse> {
+    if (this.agentCapabilities?.loadSession === false) {
+      throw new Error("Agent does not support session/load");
+    }
+    const response = await this.client.request<SessionInfoResponse>(
+      "session/load",
+      { sessionId, cwd: this.opts.agentCwd, mcpServers: [] },
+      REQUEST_TIMEOUT_MS
+    );
+    this.sessionId = response.sessionId ?? sessionId;
+    this.opts.handlers.onConfig(response.configOptions ?? null, response.models ?? null);
+    return response;
+  }
+
+  async prompt(blocks: ContentBlock[]): Promise<PromptResponse> {
+    const sessionId = this.requireSessionId();
+    return this.client.request<PromptResponse>("session/prompt", { sessionId, prompt: blocks });
+  }
+
+  async cancel(): Promise<void> {
+    const sessionId = this.requireSessionId();
+    this.client.notify("session/cancel", { sessionId });
+  }
+
+  async authenticate(methodId: string): Promise<void> {
+    await this.client.request("authenticate", { methodId });
+  }
+
+  async setConfigOption(configId: string, value: string): Promise<void> {
+    const sessionId = this.requireSessionId();
+    await this.client.request("session/set_config_option", { sessionId, configId, value });
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    const sessionId = this.requireSessionId();
+    try {
+      await this.client.request("session/set_model", { sessionId, modelId });
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32601) {
+        await this.setConfigOption("model", modelId);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async handleAgentRequest(method: string, params: any): Promise<unknown> {
+    switch (method) {
+      case "session/request_permission":
+        return this.handleRequestPermission(params);
+      case "elicitation/create":
+        return this.handleElicitation(params);
+      case "cursor/ask_question":
+        return this.handleAskQuestion(params);
+      case "cursor/create_plan":
+        return this.handleCreatePlan(params);
+      case "cursor/update_todos":
+        return this.handleUpdateTodos(params);
+      case "fs/read_text_file":
+      case "fs/write_text_file":
+      case "terminal/create":
+      case "terminal/output":
+      case "terminal/release":
+      case "terminal/wait_for_exit":
+      case "terminal/kill":
+        throw new JsonRpcError(-32601, "Client capability not supported: " + method);
+      default:
+        throw new JsonRpcError(-32601, "Method not found: " + method);
+    }
+  }
+
+  private requireSessionId(): string {
+    if (!this.sessionId) {
+      throw new Error("No active ACP session");
+    }
+    return this.sessionId;
+  }
+
+  private handleRequestPermission(params: any): unknown {
+    const options: PermissionOption[] = Array.isArray(params?.options) ? params.options : [];
+    const toolKind = params?.toolCall?.kind;
+    const option = selectPermission(this.opts.permissionMode, options, toolKind);
+    return option
+      ? { outcome: { outcome: "selected", optionId: option.optionId } }
+      : { outcome: { outcome: "cancelled" } };
+  }
+
+  private async handleElicitation(params: any): Promise<unknown> {
+    if (params?.mode === "form") {
+      const schema: ElicitationSchema | undefined = params.requestedSchema;
+      const answer = await this.opts.handlers.onQuestion({
+        questionId: randomUUID(),
+        source: "elicitation",
+        title: schema?.title ?? "Question",
+        message: params.message,
+        fields: mapSchema(schema),
+      });
+      return {
+        action: answer.action,
+        content: answer.action === "accept" ? answer.content ?? {} : undefined,
+      };
+    }
+    if (params?.mode === "url") {
+      this.opts.handlers.onOpenUrl(String(params.url ?? ""));
+      return { action: "accept" };
+    }
+    throw new JsonRpcError(-32602, "Unsupported elicitation mode");
+  }
+
+  private async handleAskQuestion(params: any): Promise<unknown> {
+    const rawOptions: any[] = Array.isArray(params?.options) ? params.options : [];
+    const answer = await this.opts.handlers.onQuestion({
+      questionId: randomUUID(),
+      source: "cursor",
+      title: params?.title ?? params?.question ?? "Question",
+      fields: [
+        {
+          name: "answer",
+          label: "Answer",
+          type: "select",
+          options: rawOptions.map((o: any) => ({
+            value: o?.id ?? o?.optionId ?? o?.label ?? o?.name ?? "",
+            label: o?.label ?? o?.name ?? "",
+          })),
+        },
+      ],
+      allowFreeform: true,
+    });
+    return { optionId: answer.optionId ?? answer.content?.answer, text: answer.text };
+  }
+
+  private async handleCreatePlan(params: any): Promise<unknown> {
+    const answer = await this.opts.handlers.onQuestion({
+      questionId: randomUUID(),
+      source: "plan",
+      title: params?.title ?? "Plan",
+      message: params?.plan,
+      fields: [],
+    });
+    return { accepted: answer.action === "accept" };
+  }
+
+  private handleUpdateTodos(params: any): unknown {
+    const todos: any[] = Array.isArray(params?.todos) ? params.todos : [];
+    const entries: PlanEntry[] = todos.map((t: any) => ({
+      content: t?.content ?? t?.title ?? "",
+      status: normalizeTodoStatus(t?.status),
+    }));
+    this.opts.handlers.onUpdate({ sessionUpdate: "plan", entries });
+    return {};
+  }
+}
+
+function normalizeTodoStatus(status: unknown): PlanEntry["status"] {
+  if (status === "completed" || status === "in_progress" || status === "pending") {
+    return status;
+  }
+  return "pending";
+}
+
+function questionFieldType(prop: ElicitationSchemaProperty): QuestionField["type"] {
+  if (prop.type === "string") {
+    return prop.enum || prop.oneOf ? "select" : "text";
+  }
+  if (prop.type === "array") return "multiselect";
+  if (prop.type === "boolean") return "boolean";
+  if (prop.type === "number" || prop.type === "integer") return "number";
+  return "text";
+}
+
+function oneOfOptions(
+  items: { const: string; title?: string; description?: string }[] | undefined
+): QuestionField["options"] {
+  return (items ?? []).map((item) => ({
+    value: item.const,
+    label: item.title ?? item.const,
+    description: item.description,
+  }));
+}
+
+function questionFieldOptions(prop: ElicitationSchemaProperty): QuestionField["options"] {
+  if (prop.enum) return prop.enum.map((value) => ({ value, label: value }));
+  if (prop.oneOf) return oneOfOptions(prop.oneOf);
+  if (prop.items?.enum) return prop.items.enum.map((value) => ({ value, label: value }));
+  if (prop.items?.anyOf) return oneOfOptions(prop.items.anyOf);
+  return undefined;
+}
+
+function mapSchema(schema: ElicitationSchema | null | undefined): QuestionField[] {
+  const properties = schema?.properties;
+  if (!properties) return [];
+  const required = new Set(schema?.required ?? []);
+  return Object.entries(properties).map(([name, prop]) => {
+    const field: QuestionField = {
+      name,
+      label: prop.title ?? name,
+      type: questionFieldType(prop),
+      required: required.has(name),
+    };
+    if (prop.description !== undefined) field.description = prop.description;
+    if (prop.default !== undefined) field.default = prop.default;
+    const options = questionFieldOptions(prop);
+    if (options) field.options = options;
+    return field;
+  });
+}
+
+function errorText(err: unknown): string {
+  const parts: string[] = [];
+  if (err instanceof JsonRpcError) {
+    parts.push(err.message);
+    if (err.data !== undefined) {
+      try {
+        parts.push(JSON.stringify(err.data));
+      } catch {
+        // ignore non-serializable data
+      }
+    }
+  } else if (err instanceof Error) {
+    parts.push(err.message);
+  } else if (typeof err === "string") {
+    parts.push(err);
+  } else if (err !== undefined) {
+    try {
+      parts.push(JSON.stringify(err));
+    } catch {
+      // ignore non-serializable value
+    }
+  }
+  return parts.join(" ").toLowerCase();
+}
+
+export function isAuthError(err: unknown): boolean {
+  if (err instanceof JsonRpcError && err.code === -32000) return true;
+  const text = errorText(err);
+  return text.includes("auth_required") || text.includes("auth");
+}

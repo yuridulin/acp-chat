@@ -1,0 +1,1288 @@
+// Owns chats, ACP processes, streaming updates and persistence.
+
+import * as vscode from "vscode";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+
+import { AcpClient } from "../acp/client";
+import {
+  expandVars,
+  isInsideWorkspace,
+  mapAgentToLocal,
+  mapLocalToAgent,
+} from "../acp/paths";
+import type { PathMapEntry } from "../acp/paths";
+import type { PermissionMode } from "../acp/permissions";
+import { AcpSession, isAuthError } from "../acp/session";
+import type { PendingQuestion } from "../acp/session";
+import { ChildProcessTransport } from "../acp/transport";
+import type { Transport } from "../acp/transport";
+import type {
+  AuthMethod,
+  ConfigOption,
+  ContentBlock,
+  PlanEntry,
+  SessionModels,
+  SessionUpdate,
+  ToolCallContent,
+  ToolKind,
+  ToolStatus,
+} from "../acp/types";
+import { logger } from "../log";
+import type {
+  ChatItem,
+  ChatStatus,
+  ContextItem,
+  HostMessage,
+  Question,
+  QuestionAnswer,
+  TabInfo,
+  ToolContent,
+  WebviewState,
+} from "../webview/protocol";
+import { configToView, modelsToView } from "../webview/protocol";
+import { ChatStore } from "./store";
+import type { StoredChat } from "./store";
+import { titleFromText } from "./titles";
+
+export interface ManagerSettings {
+  command: string;
+  args: string[];
+  cwd: string;
+  agentCwd: string;
+  env: Record<string, string>;
+  pathMap: PathMapEntry[];
+  idleTimeoutMinutes: number;
+  maxActiveProcesses: number;
+  permissionMode: PermissionMode;
+  logProtocol: boolean;
+}
+
+export interface ManagerOptions {
+  context: vscode.ExtensionContext;
+  store: ChatStore;
+  settings: () => ManagerSettings;
+  workspaceFolders: () => string[];
+  broadcast: (msg: HostMessage) => void;
+  openExternal: (url: string) => void;
+}
+
+interface TabsState {
+  ids: string[];
+  activeId: string | null;
+}
+
+interface ChatRuntime {
+  transport?: Transport;
+  client?: AcpClient;
+  session?: AcpSession;
+  status: ChatStatus;
+  error?: string;
+  ready?: boolean;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  cancelTimer?: ReturnType<typeof setTimeout>;
+  saveTimer?: ReturnType<typeof setTimeout>;
+  currentAssistantId?: string | null;
+  currentThoughtId?: string | null;
+  planItemId?: string | null;
+  pendingQuestions: Map<string, (answer: QuestionAnswer) => void>;
+  configOptions?: ConfigOption[] | null;
+  models?: SessionModels | null;
+  currentModelId?: string | null;
+  starting?: Promise<void>;
+  lastSpawn?: number;
+  replaying?: boolean;
+  queue: { id: string; text: string; context: ContextItem[] }[];
+}
+
+interface ChatEntry {
+  chat: StoredChat;
+  runtime: ChatRuntime;
+}
+
+interface ToolCallUpdate {
+  toolCallId?: string;
+  title?: string;
+  kind?: ToolKind;
+  status?: ToolStatus;
+  content?: ToolCallContent[];
+  locations?: { path: string; line?: number | null }[];
+  rawInput?: unknown;
+  rawOutput?: unknown;
+}
+
+type AssistantItem = Extract<ChatItem, { kind: "assistant" }>;
+type ThoughtItem = Extract<ChatItem, { kind: "thought" }>;
+type ToolItem = Extract<ChatItem, { kind: "tool" }>;
+type PlanItem = Extract<ChatItem, { kind: "plan" }>;
+type QuestionItem = Extract<ChatItem, { kind: "question" }>;
+
+const TABS_KEY = "acpChat.tabs";
+const MAX_CHUNK = 30000;
+const TRUNCATION_SUFFIX = "...[truncated]";
+const SAVE_DEBOUNCE_MS = 500;
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function stringifyValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  return stringifyJson(value);
+}
+
+function stringifyJson(value: unknown): string {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? String(value) : text;
+  } catch {
+    return String(value);
+  }
+}
+
+function truncate(text: string): string {
+  return text.length > MAX_CHUNK ? text.slice(0, MAX_CHUNK) + TRUNCATION_SUFFIX : text;
+}
+
+function contentText(content: unknown): string | null {
+  if (content === null || typeof content !== "object") return null;
+  const block = content as { type?: unknown; text?: unknown };
+  if (block.type === "text" && typeof block.text === "string") return block.text;
+  return null;
+}
+
+function normalizePlanStatus(status: unknown): PlanEntry["status"] {
+  return status === "in_progress" || status === "completed" ? status : "pending";
+}
+
+export class ChatManager {
+  private readonly entries = new Map<string, ChatEntry>();
+  private activeId: string | null = null;
+
+  constructor(private readonly opts: ManagerOptions) {}
+
+  async init(): Promise<void> {
+    const saved = this.opts.context.workspaceState.get<TabsState>(TABS_KEY);
+    for (const id of saved?.ids ?? []) {
+      const chat = await this.opts.store.load(id);
+      if (chat) this.entries.set(id, this.createEntry(chat));
+    }
+    if (this.entries.size === 0) {
+      await this.createChat();
+    } else {
+      this.activeId =
+        saved?.activeId && this.entries.has(saved.activeId)
+          ? saved.activeId
+          : ([...this.entries.keys()][0] ?? null);
+      await this.persistTabs();
+      this.broadcastTabs();
+    }
+    this.opts.broadcast({ type: "state", state: this.getState() });
+  }
+
+  getState(): WebviewState {
+    const entry = this.activeId ? this.entries.get(this.activeId) : undefined;
+    if (!entry) {
+      return {
+        tabs: this.getTabs(),
+        activeId: null,
+        items: [],
+        draft: "",
+        context: [],
+        status: "idle",
+        configOptions: [],
+        models: [],
+        currentModelId: null,
+        permissionMode: this.opts.settings().permissionMode,
+        queue: [],
+      };
+    }
+    const { chat, runtime } = entry;
+    return {
+      tabs: this.getTabs(),
+      activeId: chat.id,
+      items: chat.items,
+      draft: chat.draft,
+      context: chat.context,
+      status: runtime.status,
+      error: runtime.error,
+      configOptions: configToView(runtime.configOptions),
+      models: modelsToView(runtime.models),
+      currentModelId: runtime.currentModelId ?? chat.model ?? null,
+      permissionMode: this.opts.settings().permissionMode,
+      queue: runtime.queue.map((q) => ({ id: q.id, text: q.text })),
+    };
+  }
+
+  async createChat(): Promise<string> {
+    const now = Date.now();
+    const chat: StoredChat = {
+      id: randomUUID(),
+      title: "New chat",
+      createdAt: now,
+      updatedAt: now,
+      items: [],
+      draft: "",
+      context: [],
+      model: null,
+      config: {},
+    };
+    this.entries.set(chat.id, this.createEntry(chat));
+    this.activeId = chat.id;
+    try {
+      await this.opts.store.save(chat);
+    } catch (err) {
+      logger.error("Failed to save new chat", err);
+    }
+    await this.persistTabs();
+    this.broadcastTabs();
+    this.opts.broadcast({ type: "state", state: this.getState() });
+    this.warmup(chat.id);
+    return chat.id;
+  }
+
+  async closeChat(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    if (entry.runtime.status === "running") {
+      const choice = await vscode.window.showWarningMessage(
+        "Chat is running. Close and stop it?",
+        { modal: true },
+        "Close",
+      );
+      if (choice !== "Close") return;
+    }
+    if (entry.runtime.session) {
+      try {
+        await entry.runtime.session.cancel();
+      } catch (err) {
+        logger.info("Cancel before close failed: " + errorMessage(err));
+      }
+    }
+    await this.flushSave(entry);
+    const ids = [...this.entries.keys()];
+    const index = ids.indexOf(id);
+    this.entries.delete(id);
+    await this.killRuntime(entry);
+    try {
+      await this.opts.store.delete(id);
+    } catch (err) {
+      logger.error("Failed to delete chat file", err);
+    }
+    if (this.activeId === id) {
+      const remaining = [...this.entries.keys()];
+      this.activeId = remaining[index] ?? remaining[index - 1] ?? null;
+    }
+    await this.persistTabs();
+    this.broadcastTabs();
+    this.opts.broadcast({ type: "state", state: this.getState() });
+  }
+
+  selectChat(id: string): void {
+    if (!this.entries.has(id)) return;
+    this.activeId = id;
+    this.persistTabsSoon();
+    this.broadcastTabs();
+    this.opts.broadcast({ type: "state", state: this.getState() });
+    this.warmup(id);
+  }
+
+  // Connect lazily-but-eagerly: load models/config so the picker works before sending.
+  private warmup(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry || entry.runtime.ready || entry.runtime.starting) return;
+    void this.ensureRuntime(entry).catch(() => {
+      // errors surface as notices/status; warmup must not throw
+    });
+  }
+
+  async renameChat(id: string, title?: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    let nextTitle = title?.trim();
+    if (nextTitle === undefined) {
+      const input = await vscode.window.showInputBox({
+        prompt: "Chat title",
+        value: entry.chat.title,
+      });
+      if (input === undefined) return;
+      nextTitle = input.trim();
+    }
+    if (!nextTitle) return;
+    entry.chat.title = nextTitle;
+    entry.chat.updatedAt = Date.now();
+    this.scheduleSave(entry);
+    this.broadcastTabs();
+  }
+
+  async send(id: string, text: string, context: ContextItem[]): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry || !text.trim()) return;
+    const { chat, runtime } = entry;
+    if (runtime.status === "running") {
+      // Steering: queue the message; it runs right after the current one.
+      const queuedContext = context.length > 0 ? context : chat.context;
+      runtime.queue.push({ id: randomUUID(), text, context: queuedContext.map((c) => ({ ...c })) });
+      chat.context = [];
+      this.broadcastQueue(id);
+      this.opts.broadcast({ type: "context", chatId: id, context: [] });
+      this.scheduleSave(entry);
+      return;
+    }
+    if (runtime.idleTimer) {
+      clearTimeout(runtime.idleTimer);
+      runtime.idleTimer = undefined;
+    }
+    try {
+      await this.ensureRuntime(entry);
+    } catch {
+      return;
+    }
+    if (this.entries.get(id) !== entry) return;
+    const session = runtime.session;
+    if (!session) return;
+
+    runtime.status = "running";
+    runtime.error = undefined;
+    this.broadcastStatus(id);
+
+    if (chat.title === "New chat") {
+      const nextTitle = titleFromText(text);
+      if (nextTitle !== chat.title) {
+        chat.title = nextTitle;
+        this.broadcastTabs();
+      }
+    }
+
+    const usedContext = context.length > 0 ? context : chat.context;
+    const userItem: ChatItem = {
+      kind: "user",
+      id: randomUUID(),
+      text,
+      context: usedContext.map((item) => ({ ...item })),
+    };
+    chat.items.push(userItem);
+    this.opts.broadcast({ type: "itemAdded", chatId: id, item: userItem });
+    chat.context = [];
+    this.opts.broadcast({ type: "context", chatId: id, context: [] });
+    runtime.currentAssistantId = null;
+    runtime.currentThoughtId = null;
+    runtime.planItemId = null;
+    this.scheduleSave(entry);
+
+    const blocks = this.buildPrompt(text, usedContext);
+    try {
+      await session.prompt(blocks);
+      if (this.entries.get(id) !== entry) return;
+      runtime.status = "idle";
+      runtime.error = undefined;
+      this.broadcastStatus(id);
+      await this.flushSave(entry);
+      this.resetIdleTimer(entry);
+      this.processQueue(id);
+    } catch (err) {
+      if (this.entries.get(id) !== entry) return;
+      if (isAuthError(err)) {
+        runtime.status = "idle";
+        runtime.error = undefined;
+        this.broadcastStatus(id);
+        await this.startAuthFlow(entry, session.authMethods);
+      } else {
+        this.setError(entry, errorMessage(err));
+      }
+    } finally {
+      if (runtime.cancelTimer) {
+        clearTimeout(runtime.cancelTimer);
+        runtime.cancelTimer = undefined;
+      }
+    }
+  }
+
+  async cancel(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    const { runtime } = entry;
+    const session = runtime.session;
+    if (!session) return;
+    try {
+      await session.cancel();
+    } catch (err) {
+      logger.error("Failed to cancel session", err);
+    }
+    // Return the cancelled prompt to the input so it can be edited and resent.
+    const lastUser = [...entry.chat.items].reverse().find((it) => it.kind === "user");
+    if (lastUser && lastUser.kind === "user" && lastUser.text.trim() !== "") {
+      entry.chat.draft = lastUser.text;
+      this.opts.broadcast({ type: "draft", chatId: id, draft: lastUser.text });
+      this.scheduleSave(entry);
+    }
+    if (runtime.cancelTimer) clearTimeout(runtime.cancelTimer);
+    runtime.cancelTimer = setTimeout(() => {
+      runtime.cancelTimer = undefined;
+      if (this.entries.get(id) !== entry) return;
+      if (runtime.status !== "running") return;
+      logger.info("Cancel timed out; stopping the agent process");
+      void this.killRuntime(entry);
+    }, 2000);
+  }
+
+  async reconnect(id: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    await this.killRuntime(entry);
+    entry.runtime.status = "idle";
+    entry.runtime.error = undefined;
+    try {
+      await this.ensureRuntime(entry);
+    } catch {
+      return;
+    }
+    this.addNotice(entry.chat, "Reconnected", "info");
+  }
+
+  addContext(id: string, item: ContextItem): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.chat.context.push(item);
+    entry.chat.updatedAt = Date.now();
+    this.opts.broadcast({ type: "context", chatId: id, context: entry.chat.context });
+    this.scheduleSave(entry);
+  }
+
+  removeContext(id: string, index: number): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    if (index < 0 || index >= entry.chat.context.length) return;
+    entry.chat.context.splice(index, 1);
+    entry.chat.updatedAt = Date.now();
+    this.opts.broadcast({ type: "context", chatId: id, context: entry.chat.context });
+    this.scheduleSave(entry);
+  }
+
+  setDraft(id: string, text: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.chat.draft = text;
+    this.scheduleSave(entry);
+  }
+
+  answerQuestion(id: string, questionId: string, answer: QuestionAnswer): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    const { chat, runtime } = entry;
+    const resolver = runtime.pendingQuestions.get(questionId);
+    runtime.pendingQuestions.delete(questionId);
+    const item = chat.items.find(
+      (candidate): candidate is QuestionItem =>
+        candidate.kind === "question" && candidate.question.questionId === questionId,
+    );
+    if (item) {
+      item.question.resolved = true;
+      this.opts.broadcast({
+        type: "itemPatched",
+        chatId: id,
+        id: item.id,
+        patch: { question: { ...item.question } },
+      });
+    }
+    this.scheduleSave(entry);
+    if (resolver) resolver(answer);
+  }
+
+  async setModel(id: string, modelId: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    try {
+      await this.ensureRuntime(entry);
+    } catch {
+      return;
+    }
+    const session = entry.runtime.session;
+    if (!session) return;
+    try {
+      await session.setModel(modelId);
+      entry.chat.model = modelId;
+      entry.runtime.currentModelId = modelId;
+      if (entry.runtime.models) entry.runtime.models.currentModelId = modelId;
+      this.scheduleSave(entry);
+      this.broadcastConfig(entry.chat);
+    } catch (err) {
+      this.addNotice(entry.chat, "Failed to set model: " + errorMessage(err), "error");
+    }
+  }
+
+  async setConfig(id: string, configId: string, value: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    try {
+      await this.ensureRuntime(entry);
+    } catch {
+      return;
+    }
+    const session = entry.runtime.session;
+    if (!session) return;
+    try {
+      await session.setConfigOption(configId, value);
+      entry.chat.config[configId] = value;
+      const option = entry.runtime.configOptions?.find((candidate) => candidate.id === configId);
+      if (option) option.currentValue = value;
+      this.scheduleSave(entry);
+      this.broadcastConfig(entry.chat);
+    } catch (err) {
+      this.addNotice(entry.chat, "Failed to set " + configId + ": " + errorMessage(err), "error");
+    }
+  }
+
+  clearQueue(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.runtime.queue = [];
+    this.broadcastQueue(id);
+    this.scheduleSave(entry);
+  }
+
+  private broadcastQueue(chatId: string): void {
+    const entry = this.entries.get(chatId);
+    if (!entry) return;
+    this.opts.broadcast({ type: "queue", chatId, queue: entry.runtime.queue.map((q) => ({ id: q.id, text: q.text })) });
+  }
+
+  private processQueue(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry || entry.runtime.status === "running") return;
+    const next = entry.runtime.queue.shift();
+    this.broadcastQueue(id);
+    if (next) void this.send(id, next.text, next.context);
+  }
+
+  async openFile(filePath: string, line?: number): Promise<void> {
+    if (!isInsideWorkspace(filePath, this.opts.workspaceFolders())) {
+      this.noticeActive("Path outside workspace: " + filePath, "error");
+      return;
+    }
+    try {
+      const document = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+      const editor = await vscode.window.showTextDocument(document);
+      if (line !== undefined) {
+        const position = new vscode.Position(Math.max(0, line - 1), 0);
+        editor.selection = new vscode.Selection(position, position);
+        editor.revealRange(new vscode.Range(position, position));
+      }
+    } catch (err) {
+      logger.error("Failed to open file " + filePath, err);
+      this.noticeActive("Could not open " + filePath + ": " + errorMessage(err), "error");
+    }
+  }
+
+  async openDiff(filePath: string, oldText: string, newText: string): Promise<void> {
+    try {
+      const dir = path.join(this.opts.context.globalStorageUri.fsPath, "tmp");
+      await fs.mkdir(dir, { recursive: true });
+      const base = path.basename(filePath);
+      const hash = createHash("sha1")
+        .update(filePath)
+        .update(String(Date.now()))
+        .update(String(Math.random()))
+        .digest("hex")
+        .slice(0, 8);
+      const oldPath = path.join(dir, hash + "-" + base);
+      await fs.writeFile(oldPath, oldText, "utf8");
+      let newPath = filePath;
+      try {
+        await fs.access(filePath);
+      } catch {
+        newPath = path.join(dir, hash + "-new-" + base);
+        await fs.writeFile(newPath, newText, "utf8");
+      }
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        vscode.Uri.file(oldPath),
+        vscode.Uri.file(newPath),
+        "ACP diff: " + base,
+      );
+    } catch (err) {
+      logger.error("Failed to open diff for " + filePath, err);
+      this.noticeActive("Could not open diff for " + filePath + ": " + errorMessage(err), "error");
+    }
+  }
+
+  async dispose(): Promise<void> {
+    for (const entry of [...this.entries.values()]) {
+      this.clearTimers(entry.runtime);
+      if (entry.runtime.saveTimer) {
+        clearTimeout(entry.runtime.saveTimer);
+        entry.runtime.saveTimer = undefined;
+      }
+      try {
+        await this.opts.store.save(entry.chat);
+      } catch (err) {
+        logger.error("Failed to flush chat on dispose", err);
+      }
+      try {
+        await this.killRuntime(entry);
+      } catch (err) {
+        logger.error("Failed to stop agent process on dispose", err);
+      }
+    }
+  }
+
+  // ---- runtime ----
+
+  private createEntry(chat: StoredChat): ChatEntry {
+    return {
+      chat,
+      runtime: {
+        status: "idle",
+        pendingQuestions: new Map(),
+        currentModelId: chat.model ?? null,
+        queue: [],
+      },
+    };
+  }
+
+  private pathMap(): PathMapEntry[] {
+    const vars = { workspaceFolder: this.opts.workspaceFolders()[0] ?? process.cwd() };
+    return this.opts.settings().pathMap.map((entry) => ({
+      from: expandVars(entry.from, vars),
+      to: expandVars(entry.to, vars),
+    }));
+  }
+
+  private async ensureRuntime(entry: ChatEntry): Promise<void> {
+    const runtime = entry.runtime;
+    if (runtime.ready && runtime.session && runtime.client && !runtime.client.closed && runtime.transport?.alive) {
+      return;
+    }
+    if (runtime.starting) {
+      await runtime.starting;
+      return;
+    }
+    const task = this.spawnRuntime(entry).finally(() => {
+      if (runtime.starting === task) runtime.starting = undefined;
+    });
+    runtime.starting = task;
+    await task;
+  }
+
+  private async spawnRuntime(entry: ChatEntry): Promise<void> {
+    const { chat, runtime } = entry;
+    const settings = this.opts.settings();
+    const vars = { workspaceFolder: this.opts.workspaceFolders()[0] ?? process.cwd() };
+    const cwd = expandVars(settings.cwd, vars);
+    if (!path.isAbsolute(cwd)) {
+      const message = "ACP cwd is not absolute: " + cwd;
+      this.setError(entry, message);
+      throw new Error(message);
+    }
+    const agentCwd = settings.agentCwd ? expandVars(settings.agentCwd, vars) : cwd;
+
+    if (runtime.transport) await this.killRuntime(entry);
+    await this.enforceProcessLimit(entry);
+
+    runtime.ready = false;
+    runtime.status = "starting";
+    runtime.error = undefined;
+    runtime.lastSpawn = Date.now();
+    this.broadcastStatus(chat.id);
+
+    const transport = new ChildProcessTransport({
+      command: settings.command,
+      args: settings.args,
+      cwd,
+      env: settings.env,
+      onStderr: (line) => logger.info("[stderr] " + line),
+    });
+    const client = new AcpClient(transport, {
+      onProtocol: (dir, line) => {
+        if (this.opts.settings().logProtocol) logger.protocol(dir, line);
+      },
+      onNotification: (method) => {
+        if (method !== "session/update") logger.info("[notification] " + method);
+      },
+      onClose: () => {
+        if (runtime.client === client && this.entries.get(chat.id) === entry) {
+          this.handleProcessClose(entry);
+        }
+      },
+    });
+    const session = new AcpSession(client, {
+      agentCwd,
+      permissionMode: settings.permissionMode,
+      handlers: {
+        onUpdate: (update) => this.applyUpdate(entry, update),
+        onQuestion: (question) => this.handleQuestion(entry, question),
+        onNotice: (text, level) => this.addNotice(chat, text, level ?? "info"),
+        onAuthRequired: (methods) => {
+          this.addNotice(chat, "Authentication required", "error");
+          void this.startAuthFlow(entry, methods);
+        },
+        onConfig: (configOptions, models) => {
+          runtime.configOptions = configOptions;
+          runtime.models = models;
+          if (models?.currentModelId) runtime.currentModelId = models.currentModelId;
+          this.broadcastConfig(chat);
+        },
+        onOpenUrl: (url) => this.opts.openExternal(url),
+      },
+    });
+    runtime.transport = transport;
+    runtime.client = client;
+    runtime.session = session;
+    transport.start();
+
+    try {
+      await session.initialize();
+    } catch (err) {
+      if (isAuthError(err)) {
+        runtime.status = "idle";
+        runtime.error = undefined;
+        runtime.ready = false;
+        this.broadcastStatus(chat.id);
+        await this.startAuthFlow(entry, session.authMethods);
+        throw new Error("Authentication required");
+      }
+      this.setError(entry, errorMessage(err));
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+
+    try {
+      if (chat.sessionId && session.agentCapabilities?.loadSession) {
+        try {
+          runtime.replaying = true;
+          let loaded;
+          try {
+            loaded = await session.loadSession(chat.sessionId);
+          } finally {
+            runtime.replaying = false;
+          }
+          chat.sessionId = loaded.sessionId ?? chat.sessionId;
+        } catch (err) {
+          logger.info("session/load failed: " + errorMessage(err));
+          this.addNotice(chat, "Could not restore previous session; starting a new one", "info");
+          const created = await session.newSession();
+          chat.sessionId = created.sessionId ?? session.sessionId ?? chat.sessionId;
+        }
+      } else {
+        const created = await session.newSession();
+        chat.sessionId = created.sessionId ?? session.sessionId ?? chat.sessionId;
+      }
+    } catch (err) {
+      if (isAuthError(err)) {
+        runtime.status = "idle";
+        runtime.error = undefined;
+        runtime.ready = false;
+        this.broadcastStatus(chat.id);
+        await this.startAuthFlow(entry, session.authMethods);
+        throw new Error("Authentication required");
+      }
+      this.setError(entry, errorMessage(err));
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+
+    if (this.entries.get(chat.id) !== entry) {
+      await this.killRuntime(entry);
+      return;
+    }
+    runtime.ready = true;
+    runtime.status = "idle";
+    runtime.error = undefined;
+    this.scheduleSave(entry);
+    this.broadcastStatus(chat.id);
+  }
+
+  private async killRuntime(entry: ChatEntry): Promise<void> {
+    const runtime = entry.runtime;
+    runtime.ready = false;
+    this.clearTimers(runtime);
+    const client = runtime.client;
+    const transport = runtime.transport;
+    runtime.client = undefined;
+    runtime.transport = undefined;
+    runtime.session = undefined;
+    this.resolvePendingQuestions(entry, { action: "cancel" });
+    client?.dispose();
+    if (transport) {
+      try {
+        await transport.kill();
+      } catch (err) {
+        logger.error("Failed to stop agent process", err);
+      }
+    }
+  }
+
+  private handleProcessClose(entry: ChatEntry): void {
+    if (this.entries.get(entry.chat.id) !== entry) return;
+    const { chat, runtime } = entry;
+    if (!runtime.client && !runtime.transport) return;
+    const wasRunning = runtime.status === "running" || runtime.status === "starting";
+    runtime.ready = false;
+    this.clearTimers(runtime);
+    runtime.client = undefined;
+    runtime.transport = undefined;
+    runtime.session = undefined;
+    this.resolvePendingQuestions(entry, { action: "cancel" });
+    if (wasRunning) {
+      runtime.status = "error";
+      runtime.error = "Agent process exited";
+      this.addNotice(chat, "Agent process exited", "error");
+    } else {
+      runtime.status = "idle";
+      runtime.error = undefined;
+    }
+    this.broadcastStatus(chat.id);
+    this.scheduleSave(entry);
+  }
+
+  private async enforceProcessLimit(entry: ChatEntry): Promise<void> {
+    const max = this.opts.settings().maxActiveProcesses;
+    if (!Number.isFinite(max) || max <= 0) return;
+    let alive = [...this.entries.values()].filter(
+      (candidate) => candidate !== entry && candidate.runtime.transport?.alive,
+    );
+    while (alive.length >= max) {
+      const victim = alive
+        .filter((candidate) => candidate.runtime.status !== "running" && candidate.runtime.status !== "starting")
+        .sort((a, b) => (a.runtime.lastSpawn ?? 0) - (b.runtime.lastSpawn ?? 0))[0];
+      if (!victim) return;
+      logger.info("Stopping the oldest idle chat to stay within maxActiveProcesses");
+      await this.killRuntime(victim);
+      victim.runtime.status = "idle";
+      this.broadcastStatus(victim.chat.id);
+      alive = alive.filter((candidate) => candidate !== victim);
+    }
+  }
+
+  private resetIdleTimer(entry: ChatEntry): void {
+    const runtime = entry.runtime;
+    if (runtime.idleTimer) {
+      clearTimeout(runtime.idleTimer);
+      runtime.idleTimer = undefined;
+    }
+    const minutes = this.opts.settings().idleTimeoutMinutes;
+    if (!Number.isFinite(minutes) || minutes <= 0) return;
+    runtime.idleTimer = setTimeout(() => {
+      runtime.idleTimer = undefined;
+      if (this.entries.get(entry.chat.id) !== entry) return;
+      if (runtime.status === "running" || runtime.status === "starting") return;
+      logger.info("Idle timeout: stopping the agent process");
+      void this.killRuntime(entry).then(() => {
+        runtime.status = "idle";
+        runtime.error = undefined;
+        this.broadcastStatus(entry.chat.id);
+      });
+    }, minutes * 60000);
+  }
+
+  private clearTimers(runtime: ChatRuntime): void {
+    if (runtime.idleTimer) {
+      clearTimeout(runtime.idleTimer);
+      runtime.idleTimer = undefined;
+    }
+    if (runtime.cancelTimer) {
+      clearTimeout(runtime.cancelTimer);
+      runtime.cancelTimer = undefined;
+    }
+  }
+
+  // ---- streaming updates ----
+
+  private applyUpdate(entry: ChatEntry, update: SessionUpdate): void {
+    if (this.entries.get(entry.chat.id) !== entry) return;
+    // session/load replays history we already persist; do not duplicate it.
+    if (entry.runtime.replaying) return;
+    const { chat, runtime } = entry;
+    switch (update.sessionUpdate) {
+      case "agent_message_chunk": {
+        const text = contentText((update as unknown as { content: ContentBlock }).content);
+        if (text === null) return;
+        const chunk = truncate(text);
+        const last = chat.items[chat.items.length - 1];
+        let id = runtime.currentAssistantId ?? null;
+        if (!id || !last || last.id !== id || last.kind !== "assistant") {
+          id = randomUUID();
+          const item: ChatItem = { kind: "assistant", id, text: "" };
+          chat.items.push(item);
+          runtime.currentAssistantId = id;
+          this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
+        }
+        const item = chat.items.find(
+          (candidate): candidate is AssistantItem => candidate.kind === "assistant" && candidate.id === id,
+        );
+        if (!item) return;
+        item.text += chunk;
+        this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch: {}, appendText: chunk });
+        this.scheduleSave(entry);
+        return;
+      }
+      case "agent_thought_chunk": {
+        const text = contentText((update as unknown as { content: ContentBlock }).content);
+        if (text === null) return;
+        const chunk = truncate(text);
+        const last = chat.items[chat.items.length - 1];
+        let id = runtime.currentThoughtId ?? null;
+        if (!id || !last || last.id !== id || last.kind !== "thought") {
+          id = randomUUID();
+          const item: ChatItem = { kind: "thought", id, text: "" };
+          chat.items.push(item);
+          runtime.currentThoughtId = id;
+          this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
+        }
+        const item = chat.items.find(
+          (candidate): candidate is ThoughtItem => candidate.kind === "thought" && candidate.id === id,
+        );
+        if (!item) return;
+        item.text += chunk;
+        this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch: {}, appendText: chunk });
+        this.scheduleSave(entry);
+        return;
+      }
+      case "tool_call": {
+        const call = update as unknown as ToolCallUpdate;
+        const map = this.pathMap();
+        const item: ToolItem = {
+          kind: "tool",
+          id: randomUUID(),
+          toolCallId: call.toolCallId ?? "",
+          title: call.title ?? "Tool",
+          toolKind: call.kind ?? "other",
+          status: call.status ?? "pending",
+          content: this.mapContent(call.content),
+          locations: (call.locations ?? []).map((location) => ({
+            path: mapAgentToLocal(location.path, map),
+            line: location.line ?? undefined,
+          })),
+          rawInput: call.rawInput !== undefined ? stringifyJson(call.rawInput) : undefined,
+        };
+        runtime.currentAssistantId = null;
+        chat.items.push(item);
+        this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
+        this.scheduleSave(entry);
+        return;
+      }
+      case "tool_call_update": {
+        const call = update as unknown as ToolCallUpdate;
+        const map = this.pathMap();
+        const item = chat.items.find(
+          (candidate): candidate is ToolItem =>
+            candidate.kind === "tool" && candidate.toolCallId === (call.toolCallId ?? ""),
+        );
+        if (!item) return;
+        const patch: Record<string, unknown> = {};
+        if (call.status) {
+          item.status = call.status;
+          patch.status = call.status;
+        }
+        if (call.title) {
+          item.title = call.title;
+          patch.title = call.title;
+        }
+        if (call.content && call.content.length > 0) {
+          item.content.push(...this.mapContent(call.content));
+          patch.content = item.content;
+        }
+        if (call.locations && call.locations.length > 0) {
+          for (const location of call.locations) {
+            const view = {
+              path: mapAgentToLocal(location.path, map),
+              line: location.line ?? undefined,
+            };
+            const exists = item.locations.some(
+              (known) => known.path === view.path && known.line === view.line,
+            );
+            if (!exists) item.locations.push(view);
+          }
+          patch.locations = item.locations;
+        }
+        if (call.rawOutput !== undefined) {
+          const output = truncate(stringifyValue(call.rawOutput));
+          item.rawOutput = output;
+          patch.rawOutput = output;
+        }
+        this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch });
+        this.scheduleSave(entry);
+        return;
+      }
+      case "plan": {
+        const rawEntries = (update as unknown as { entries?: PlanEntry[] }).entries ?? [];
+        const entries: PlanEntry[] = rawEntries.map((planEntry) => ({
+          content: planEntry.content,
+          status: normalizePlanStatus(planEntry.status),
+          priority: planEntry.priority,
+        }));
+        let item: PlanItem | undefined;
+        if (runtime.planItemId) {
+          item = chat.items.find(
+            (candidate): candidate is PlanItem =>
+              candidate.kind === "plan" && candidate.id === runtime.planItemId,
+          );
+        }
+        if (item) {
+          item.entries = entries;
+          this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch: { entries } });
+        } else {
+          item = { kind: "plan", id: randomUUID(), entries };
+          chat.items.push(item);
+          runtime.planItemId = item.id;
+          this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
+        }
+        this.scheduleSave(entry);
+        return;
+      }
+      case "user_message_chunk":
+      case "available_commands_update":
+      case "current_mode_update":
+        logger.info("[update] " + update.sessionUpdate);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private mapContent(content: ToolCallContent[] | undefined): ToolContent[] {
+    const map = this.pathMap();
+    const result: ToolContent[] = [];
+    for (const block of content ?? []) {
+      if (block.type === "content") {
+        const text = contentText((block as { content?: ContentBlock }).content);
+        result.push({ type: "text", text: text === null ? "[content not supported]" : truncate(text) });
+      } else if (block.type === "diff") {
+        const diff = block as unknown as { path: string; oldText?: string | null; newText: string };
+        result.push({
+          type: "diff",
+          path: mapAgentToLocal(diff.path, map),
+          oldText: diff.oldText ?? "",
+          newText: diff.newText ?? "",
+        });
+      } else {
+        result.push({ type: "text", text: "[terminal output not supported]" });
+      }
+    }
+    return result;
+  }
+
+  private handleQuestion(entry: ChatEntry, pending: PendingQuestion): Promise<QuestionAnswer> {
+    if (this.entries.get(entry.chat.id) !== entry) {
+      return Promise.resolve({ action: "cancel" });
+    }
+    const { chat, runtime } = entry;
+    const question: Question = {
+      questionId: pending.questionId,
+      source: pending.source,
+      title: pending.title,
+      message: pending.message,
+      fields: pending.fields,
+      allowFreeform: pending.allowFreeform,
+      resolved: false,
+    };
+    const item: ChatItem = { kind: "question", id: randomUUID(), question };
+    chat.items.push(item);
+    this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
+    this.scheduleSave(entry);
+    return new Promise<QuestionAnswer>((resolve) => {
+      runtime.pendingQuestions.set(pending.questionId, resolve);
+    });
+  }
+
+  private resolvePendingQuestions(entry: ChatEntry, answer: QuestionAnswer): void {
+    for (const item of entry.chat.items) {
+      if (item.kind === "question" && !item.question.resolved) {
+        item.question.resolved = true;
+        this.opts.broadcast({
+          type: "itemPatched",
+          chatId: entry.chat.id,
+          id: item.id,
+          patch: { question: { ...item.question } },
+        });
+      }
+    }
+    const resolvers = [...entry.runtime.pendingQuestions.values()];
+    entry.runtime.pendingQuestions.clear();
+    for (const resolve of resolvers) {
+      try {
+        resolve(answer);
+      } catch {
+        // A resolver must never break process cleanup.
+      }
+    }
+  }
+
+  private async startAuthFlow(entry: ChatEntry, methods: AuthMethod[]): Promise<void> {
+    const { chat, runtime } = entry;
+    const terminalMethod = methods.find(
+      (method) => method.type === "terminal" || method._meta?.["terminal-auth"] === true,
+    );
+    if (terminalMethod) {
+      const settings = this.opts.settings();
+      const args = [...settings.args, ...(terminalMethod.args ?? ["--login"])];
+      const commandLine = [settings.command, ...args].join(" ");
+      this.addNotice(chat, "Login required. Run: " + commandLine, "info");
+      const choice = await vscode.window.showInformationMessage(
+        "Login required for " + (terminalMethod.name || "the agent"),
+        "Open Login Terminal",
+      );
+      if (choice === "Open Login Terminal") {
+        const terminal = vscode.window.createTerminal("ACP Login");
+        terminal.sendText(commandLine);
+        terminal.show();
+      }
+      return;
+    }
+    const method =
+      methods.find((candidate) => candidate.type === "agent") ??
+      methods.find((candidate) => candidate.type === undefined) ??
+      methods[0];
+    if (!method || !runtime.session) {
+      this.addNotice(chat, "Authentication required. Log in, then reconnect", "error");
+      return;
+    }
+    try {
+      await runtime.session.authenticate(method.id);
+      this.addNotice(chat, "Authenticated", "info");
+    } catch (err) {
+      this.addNotice(chat, "Authentication failed: " + errorMessage(err), "error");
+    }
+  }
+
+  // ---- helpers ----
+
+  private buildPrompt(text: string, context: ContextItem[]): ContentBlock[] {
+    const map = this.pathMap();
+    const blocks: ContentBlock[] = [];
+    if (text.length > 0) blocks.push({ type: "text", text });
+    for (const item of context) {
+      if (item.kind === "image") {
+        if (item.data !== undefined && item.mimeType !== undefined) {
+          blocks.push({ type: "image", data: item.data, mimeType: item.mimeType });
+        }
+        continue;
+      }
+      if (item.kind === "selection" || item.kind === "problem") {
+        const location = item.path
+          ? item.path +
+            (item.line !== undefined
+              ? ":" + item.line + (item.endLine !== undefined ? "-" + item.endLine : "")
+              : "")
+          : item.label;
+        blocks.push({
+          type: "text",
+          text: location + "\n```\n" + (item.text ?? "") + "\n```",
+        });
+      } else {
+        const target = item.path ?? item.label;
+        const mapped = mapLocalToAgent(target, map).replace(/\\/g, "/");
+        const uri = mapped.startsWith("/") ? "file://" + mapped : "file:///" + mapped;
+        blocks.push({
+          type: "resource_link",
+          uri,
+          name: item.label,
+        });
+      }
+    }
+    return blocks;
+  }
+
+  private addNotice(chat: StoredChat, text: string, level: "info" | "error" = "info"): void {
+    const entry = this.entries.get(chat.id);
+    if (!entry) return;
+    const item: ChatItem = { kind: "notice", id: randomUUID(), text, level };
+    entry.chat.items.push(item);
+    this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
+    this.scheduleSave(entry);
+  }
+
+  private noticeActive(text: string, level: "info" | "error" = "info"): void {
+    const entry = this.activeId ? this.entries.get(this.activeId) : undefined;
+    if (entry) {
+      this.addNotice(entry.chat, text, level);
+    } else if (level === "error") {
+      void vscode.window.showErrorMessage(text);
+    } else {
+      void vscode.window.showInformationMessage(text);
+    }
+  }
+
+  private setError(entry: ChatEntry, message: string): void {
+    const { chat, runtime } = entry;
+    runtime.status = "error";
+    runtime.error = message;
+    runtime.ready = false;
+    this.addNotice(chat, message, "error");
+    this.broadcastStatus(chat.id);
+    this.scheduleSave(entry);
+  }
+
+  private broadcastStatus(chatId: string): void {
+    const entry = this.entries.get(chatId);
+    if (!entry) return;
+    this.opts.broadcast({
+      type: "status",
+      chatId,
+      status: entry.runtime.status,
+      error: entry.runtime.error,
+    });
+    this.broadcastTabs();
+  }
+
+  private broadcastTabs(): void {
+    this.opts.broadcast({ type: "tabs", tabs: this.getTabs(), activeId: this.activeId });
+  }
+
+  private broadcastConfig(chat: StoredChat): void {
+    const entry = this.entries.get(chat.id);
+    if (!entry) return;
+    this.opts.broadcast({
+      type: "config",
+      chatId: chat.id,
+      configOptions: configToView(entry.runtime.configOptions),
+      models: modelsToView(entry.runtime.models),
+      currentModelId: entry.runtime.currentModelId ?? null,
+    });
+    this.scheduleSave(entry);
+  }
+
+  private getTabs(): TabInfo[] {
+    return [...this.entries.values()].map((entry) => ({
+      id: entry.chat.id,
+      title: entry.chat.title,
+      status: entry.runtime.status,
+    }));
+  }
+
+  private scheduleSave(entry: ChatEntry): void {
+    entry.chat.updatedAt = Date.now();
+    const runtime = entry.runtime;
+    if (runtime.saveTimer) clearTimeout(runtime.saveTimer);
+    runtime.saveTimer = setTimeout(() => {
+      runtime.saveTimer = undefined;
+      void this.saveNow(entry);
+    }, SAVE_DEBOUNCE_MS);
+  }
+
+  private async saveNow(entry: ChatEntry): Promise<void> {
+    if (this.entries.get(entry.chat.id) !== entry) return;
+    try {
+      await this.opts.store.save(entry.chat);
+    } catch (err) {
+      logger.error("Failed to save chat", err);
+    }
+  }
+
+  private async flushSave(entry: ChatEntry): Promise<void> {
+    const runtime = entry.runtime;
+    if (runtime.saveTimer) {
+      clearTimeout(runtime.saveTimer);
+      runtime.saveTimer = undefined;
+    }
+    await this.saveNow(entry);
+  }
+
+  private async persistTabs(): Promise<void> {
+    const state: TabsState = { ids: [...this.entries.keys()], activeId: this.activeId };
+    await this.opts.context.workspaceState.update(TABS_KEY, state);
+  }
+
+  private persistTabsSoon(): void {
+    void this.persistTabs().catch((err: unknown) => logger.error("Failed to persist tabs", err));
+  }
+}

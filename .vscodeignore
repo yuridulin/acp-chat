@@ -1,0 +1,12 @@
+.vscode/**
+src/**
+web/**
+test/**
+out/**
+docs/**
+node_modules/**
+.gitignore
+tsconfig.json
+esbuild.js
+ui-harness*.html
+**/*.map
