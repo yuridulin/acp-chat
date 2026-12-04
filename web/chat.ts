@@ -107,7 +107,7 @@ function scheduleStreamRender(node: HTMLElement, text: string): void {
   if (state.timer !== 0) return;
   const token = ++state.token;
   node.dataset.mdToken = String(token);
-  state.timer = window.setTimeout(() => {
+  state.timer = window.requestAnimationFrame(() => {
     state.timer = 0;
     if (!node.isConnected) return;
     if (state.token !== token || node.dataset.mdToken !== String(token)) return;
@@ -116,7 +116,7 @@ function scheduleStreamRender(node: HTMLElement, text: string): void {
     } catch {
       node.textContent = state.text;
     }
-  }, 100);
+  });
 }
 
 const thoughtStarts = new WeakMap<HTMLElement, number>();

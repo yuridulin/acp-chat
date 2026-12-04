@@ -2389,3 +2389,21 @@ body[data-vscode-theme-kind="vscode-high-contrast"] {
 
 /* #12 finished-thinking label */
 .thought-done { color: var(--fg-faint); }
+
+
+/* Queue (steering) */
+.chat-queue { display: flex; flex-direction: column; gap: 3px; max-height: 120px; margin: 0 4px -4px; padding: 6px 8px 8px; border: 1px solid var(--border-medium); border-bottom: 0; border-radius: var(--radius-lg) var(--radius-lg) 0 0; background: var(--surface); overflow-y: auto; }
+.chat-queue-row { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--fg-muted); font-size: 11px; }
+.chat-queue-row .icon { width: 12px; height: 12px; flex-shrink: 0; color: var(--fg-faint); }
+.chat-queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-secondary); }
+.chat-queue-clear { align-self: flex-end; border: 0; background: transparent; color: var(--fg-faint); font: inherit; font-size: 10.5px; cursor: pointer; padding: 0; }
+.chat-queue-clear:hover { color: var(--fg); }
+.chat-stop { background: var(--surface-2); color: var(--fg); border: 1px solid var(--border-medium); }
+
+/* Parameterized model picker */
+.param-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 8px; }
+.param-name { font-size: 11px; color: var(--fg-muted); }
+.param-select { height: 22px; max-width: 130px; border: 1px solid var(--border-medium); border-radius: var(--radius-sm); background: var(--bg); color: var(--fg); font: inherit; font-size: 11px; padding: 0 4px; }
+
+/* Image context chip */
+.chat-badge-thumb { width: 16px; height: 16px; object-fit: cover; border-radius: 3px; margin-right: 3px; }

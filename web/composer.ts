@@ -2,6 +2,7 @@
 
 import type {
   ChatStatus,
+  ConfigOptionView,
   ContextItem,
   WebviewState,
 } from "../src/webview/protocol";
@@ -331,8 +332,10 @@ function currentModelLabel(state: WebviewState): string {
   if (model) return displayModelName(model.name);
   const config = state.configOptions.find((item) => item.category === "model");
   if (config) {
-    const option = config.options.find((item) => item.value === config.currentValue);
-    return displayModelName(option?.name ?? config.currentValue);
+    const parsed = parseModelValue(config.currentValue);
+    const name = displayModelName(parsed.base);
+    const effort = parsed.params.effort ?? parsed.params.reasoning ?? parsed.params.reasoning_effort;
+    return effort !== undefined ? name + " · " + effort : name;
   }
   if (state.currentModelId !== null && state.currentModelId !== "") {
     return displayModelName(state.currentModelId);
@@ -361,7 +364,7 @@ function openModelChooser(refs: ComposerRefs, anchor: HTMLElement): void {
 
   const modelConfig = state.configOptions.find((config) => config.category === "model");
   if (modelConfig) {
-    openConfigMenu(refs, modelConfig.id, anchor);
+    openParameterizedPicker(refs, modelConfig, anchor);
     return;
   }
 
@@ -440,6 +443,83 @@ function openModelPicker(refs: ComposerRefs, anchor: HTMLElement): void {
   });
 
   box.append(search, list);
+  openPopover(box, anchor, { prefer: "above", align: "left" });
+  input.focus();
+}
+
+function openParameterizedPicker(refs: ComposerRefs, config: ConfigOptionView, anchor: HTMLElement): void {
+  const values = config.options.map((o) => o.value);
+  const parsed = parseModelValue(config.currentValue);
+  const box = element("div", "model-picker");
+
+  const search = element("div", "model-picker-search");
+  search.append(icon("search"));
+  const input = element("input");
+  input.type = "search";
+  input.placeholder = "Поиск моделей";
+  input.autocomplete = "off";
+  search.append(input);
+  box.append(search);
+
+  const apply = (base: string, params: Record<string, string>): void => {
+    const match = matchOption(values, base, params);
+    if (match !== null) {
+      closeFloatingMenu();
+      refs.actions?.setConfig(refs.chatId, config.id, match);
+    }
+  };
+
+  // Parameter controls for the current base (reasoning, thinking, fast, context...).
+  const keys = paramKeys(values, parsed.base);
+  if (keys.length > 0) {
+    const head = element("div", "menu-label");
+    head.textContent = "Параметры";
+    box.append(head);
+    for (const key of keys) {
+      const vals = paramValues(values, parsed.base, key);
+      if (vals.length < 2) continue;
+      const row = element("div", "param-row");
+      const name = element("span", "param-name");
+      name.textContent = paramLabel(key);
+      const sel = element("select", "param-select");
+      for (const v of vals) {
+        const opt = element("option");
+        opt.value = v;
+        opt.textContent = v;
+        if (v === parsed.params[key]) opt.selected = true;
+        sel.append(opt);
+      }
+      sel.addEventListener("change", () => apply(parsed.base, { ...parsed.params, [key]: sel.value }));
+      row.append(name, sel);
+      box.append(row);
+    }
+  }
+
+  const modelHead = element("div", "menu-label");
+  modelHead.textContent = "Модель";
+  box.append(modelHead);
+  const list = element("div", "model-picker-list");
+  const paint = (query: string): void => {
+    list.replaceChildren();
+    const needle = query.trim().toLowerCase();
+    for (const base of uniqueBases(values)) {
+      const name = displayModelName(base);
+      if (needle !== "" && !name.toLowerCase().includes(needle) && !base.toLowerCase().includes(needle)) continue;
+      const btn = element("button", "menu-item");
+      btn.type = "button";
+      const active = base === parsed.base;
+      if (active) btn.classList.add("active");
+      const lbl = element("span", "menu-item-label");
+      lbl.textContent = name;
+      btn.append(lbl);
+      if (active) btn.append(icon("check", "menu-item-check"));
+      btn.addEventListener("click", () => apply(base, parsed.params));
+      list.append(btn);
+    }
+  };
+  paint("");
+  input.addEventListener("input", () => paint(input.value));
+  box.append(list);
   openPopover(box, anchor, { prefer: "above", align: "left" });
   input.focus();
 }

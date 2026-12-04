@@ -2,7 +2,7 @@
 <html lang="ru" data-vscode-theme-kind="vscode-light">
 <head>
 <meta charset="UTF-8" />
-<link rel="stylesheet" href="./dist/webview.css?v=1796390919803" />
+<link rel="stylesheet" href="./dist/webview.css?v=1796391564771" />
 <style>
   :root {
     --vscode-font-family: "Segoe UI", system-ui, sans-serif;
@@ -31,15 +31,15 @@
 <script>
   window.acquireVsCodeApi = () => ({ postMessage: (m) => { window.__lastPost = m; } });
 </script>
-<script src="./dist/webview.js?v=1796390919803"></script>
+<script src="./dist/webview.js?v=1796391564771"></script>
 <script>
   const state = {
     tabs: [{id:"c1",title:"git-branches",status:"idle"},{id:"c2",title:"Ну шо ты",status:"running"}],
     activeId: "c1", status: "idle", draft: "",
-    context: [{kind:"file",label:"src/branches.ts",path:"D:/w/src/branches.ts"}],
-    configOptions: [{id:"mode",name:"Mode",category:"mode",currentValue:"agent",options:[{value:"agent",name:"Agent"},{value:"ask",name:"Ask"}]}],
-    models: [{modelId:"m1",name:"claude-sonnet-4-5"},{modelId:"m2",name:"gpt-5.4"}],
-    currentModelId: "m1", permissionMode: "auto",
+    context: [{kind:"file",label:"src/branches.ts",path:"D:/w/src/branches.ts"},{kind:"image",label:"скриншот.png",mimeType:"image/png",data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="}],
+    configOptions: [{id:"mode",name:"Mode",category:"mode",currentValue:"agent",options:[{value:"agent",name:"Agent"},{value:"plan",name:"Plan"},{value:"ask",name:"Ask"}]},{id:"model",name:"Model",category:"model",currentValue:"claude-opus-4-5[thinking=true,effort=high]",options:[{value:"claude-opus-4-5[thinking=true,effort=high]",name:"claude-opus-4-5"},{value:"claude-opus-4-5[thinking=true,effort=medium]",name:"claude-opus-4-5"},{value:"claude-opus-4-5[thinking=false,effort=high]",name:"claude-opus-4-5"},{value:"claude-sonnet-4-5[thinking=true,effort=high]",name:"claude-sonnet-4-5"},{value:"claude-sonnet-4-5[thinking=true,effort=low]",name:"claude-sonnet-4-5"},{value:"gpt-5.4[reasoning=medium,fast=true]",name:"gpt-5.4"},{value:"gpt-5.4[reasoning=high,fast=false]",name:"gpt-5.4"}]}],
+    models: [], currentModelId: null, permissionMode: "auto",
+    queue: [{id:"q1",text:"Также добавь тесты для веток"}],
     items: [
       {kind:"user",id:"u1",text:"Добавь вкладки веток в Source Control и покажи дифф",context:[{kind:"selection",label:"branches.ts:10-24"}]},
       {kind:"thought",id:"t1",text:"Нужно добавить tree view для веток. Сначала прочитаю текущий код, потом внесу правки."},
