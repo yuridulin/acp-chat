@@ -112,6 +112,7 @@ Wrapper запускает `docker run --rm -i`, монтирует workspace в
 ```bat
 set "MSYSTEM=MINGW64"
 set "EXEPATH=C:\Program Files\Git"   :: корень Git for Windows, если он не в стандартном месте
+set "CURSOR_MDM_SIGN_IN_POLICY_JSON={}"
 "%LOCALAPPDATA%\cursor-agent\versions\<версия>\node.exe" "%LOCALAPPDATA%\cursor-agent\versions\<версия>\index.js" --disable-auto-update %*
 ```
 
@@ -120,6 +121,8 @@ set "EXEPATH=C:\Program Files\Git"   :: корень Git for Windows, если �
 ```
 
 `--disable-auto-update` отключает автообновление (`powershell … | iex`); CLI обновляется вручную. Прокси — через `HTTPS_PROXY` (только HTTP).
+
+`CURSOR_MDM_SIGN_IN_POLICY_JSON` задаёт MDM-политику входа явно. Без неё CLI читает политику из реестра через `reg.exe query` (`HKLM\SOFTWARE\Policies\Cursor\…`), и антивирусы с поведенческим контролем блокируют это как «запуск редактора реестра из скрипта JScript». `{}` — политики нет; если организация действительно задаёт политику входа Cursor, перенесите её значения в этот JSON.
 
 ### VS Code Remote-SSH / Dev Container
 
