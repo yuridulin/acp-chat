@@ -48,6 +48,9 @@ function createHarness(extraOnUpdate?: (update: SessionUpdate) => void): Harness
     onAuthRequired: () => {},
     onConfig: () => {},
     onOpenUrl: () => {},
+    onPermission: async () => ({ outcome: "cancelled" }),
+    onModes: () => {},
+    onCommands: () => {},
   };
 
   const session = new AcpSession(client, {

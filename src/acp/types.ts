@@ -92,7 +92,18 @@ export interface SessionInfoResponse {
   models?: SessionModels | null;
   modes?: SessionModes | null;
   configOptions?: ConfigOption[] | null;
+  availableCommands?: AvailableCommand[] | null;
   _meta?: Record<string, unknown>;
+}
+export interface SessionListEntry {
+  sessionId: string;
+  cwd?: string;
+  title?: string;
+  updatedAt?: string;
+}
+export interface SessionListResult {
+  sessions: SessionListEntry[];
+  nextCursor?: string | null;
 }
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
 export interface PromptUsage {

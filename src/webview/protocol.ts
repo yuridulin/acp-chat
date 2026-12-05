@@ -1,12 +1,12 @@
 // Host <-> webview message protocol and shared view models.
 // This file must NOT import vscode. Used by both src/ and web/.
 
-import type { ToolKind, ToolStatus, PlanEntry, ConfigOption, SessionModels } from "../acp/types";
+import type { ToolKind, ToolStatus, PlanEntry, ConfigOption, SessionModels, SessionModes } from "../acp/types";
 
 export type ChatStatus = "idle" | "starting" | "running" | "error";
 
 export interface ContextItem {
-  kind: "selection" | "file" | "folder" | "problem" | "image";
+  kind: "selection" | "file" | "folder" | "problem" | "image" | "git" | "terminal";
   label: string;
   path?: string;
   line?: number;
@@ -16,7 +16,42 @@ export interface ContextItem {
   mimeType?: string;
 }
 
-export interface QueueItemView { id: string; text: string }
+export interface QueueItemView { id: string; text: string; context: ContextItem[] }
+
+export interface CommandView {
+  name: string;
+  description?: string;
+  hint?: string;
+}
+
+export interface ModeView {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface SessionListEntry {
+  sessionId: string;
+  title: string;
+  updatedAt?: string;
+}
+
+export interface PermissionOptionView {
+  optionId: string;
+  name: string;
+  kind: string;
+}
+
+export interface PermissionRequest {
+  permissionId: string;
+  title: string;
+  message?: string;
+  toolKind?: string;
+  locations: { path: string; line?: number }[];
+  diffs: { path: string; oldText: string; newText: string }[];
+  options: PermissionOptionView[];
+  resolved?: boolean;
+}
 
 export type ToolContent =
   | { type: "text"; text: string }
@@ -63,6 +98,7 @@ export type ChatItem =
     }
   | { kind: "plan"; id: string; entries: PlanEntry[] }
   | { kind: "question"; id: string; question: Question }
+  | { kind: "permission"; id: string; permission: PermissionRequest }
   | { kind: "notice"; id: string; text: string; level: "info" | "error" }
   | {
       kind: "compaction"; id: string; status: "running" | "done" | "failed";
@@ -120,6 +156,9 @@ export interface WebviewState {
   currentModelId: string | null;
   permissionMode: string;
   queue: QueueItemView[];
+  commands: CommandView[];
+  modes: ModeView[];
+  currentModeId: string | null;
   usage?: UsageView | null;
   /** Local workspace folders with forward slashes; used to show project-relative paths. */
   workspaceRoots?: string[];
@@ -138,6 +177,9 @@ export type HostMessage =
   | { type: "agents"; chatId: string; agents: AgentProfileView[]; currentAgentId: string | null }
   | { type: "draft"; chatId: string; draft: string }
   | { type: "queue"; chatId: string; queue: QueueItemView[] }
+  | { type: "commands"; chatId: string; commands: CommandView[] }
+  | { type: "modes"; chatId: string; modes: ModeView[]; currentModeId: string | null }
+  | { type: "sessionList"; requestId: number; sessions: SessionListEntry[]; nextCursor?: string; unsupported?: boolean }
   | { type: "usage"; chatId: string; usage: UsageView | null }
   | { type: "fileSearchResults"; requestId: number; files: FileSearchResult[] }
   | { type: "batch"; messages: HostMessage[] };
@@ -152,19 +194,28 @@ export type WebviewMessage =
   | { type: "selectTab"; chatId: string }
   | { type: "renameTab"; chatId: string; title: string }
   | { type: "answerQuestion"; chatId: string; questionId: string; answer: QuestionAnswer }
+  | { type: "answerPermission"; chatId: string; permissionId: string; outcome: "selected" | "cancelled"; optionId?: string }
   | { type: "setAgent"; chatId: string; agentId: string }
   | { type: "setModel"; chatId: string; modelId: string }
   | { type: "setConfig"; chatId: string; configId: string; value: string }
+  | { type: "setMode"; chatId: string; modeId: string }
   | { type: "openFile"; path: string; line?: number }
   | { type: "openDiff"; path: string; oldText: string; newText: string }
   | { type: "openUrl"; url: string }
   | { type: "openSettings" }
   | { type: "removeContext"; chatId: string; index: number }
-  | { type: "addContextRequest"; kind: "file" | "folder" | "selection" | "problem" }
+  | { type: "addContextRequest"; kind: "file" | "folder" | "selection" | "problem" | "git" | "terminal" }
+  | { type: "addFileRange"; chatId: string; path: string; line: number; endLine: number }
   | { type: "searchFiles"; requestId: number; query: string }
   | { type: "dropFiles"; chatId: string; paths: string[] }
   | { type: "addImage"; chatId: string; data: string; mimeType: string; label: string }
   | { type: "clearQueue"; chatId: string }
+  | { type: "removeQueue"; chatId: string; queueId: string }
+  | { type: "promoteQueue"; chatId: string; queueId: string }
+  | { type: "editQueue"; chatId: string; queueId: string }
+  | { type: "restoreComposer"; chatId: string; text: string; context: ContextItem[] }
+  | { type: "listSessions"; chatId: string; requestId: number; cursor?: string }
+  | { type: "openSession"; chatId: string; sessionId: string }
   | { type: "draft"; chatId: string; text: string }
   | { type: "reconnect"; chatId: string }
   | { type: "copy"; text: string };
@@ -178,4 +229,8 @@ export function configToView(options: ConfigOption[] | null | undefined): Config
 
 export function modelsToView(models: SessionModels | null | undefined): ModelView[] {
   return (models?.availableModels ?? []).map((m) => ({ modelId: m.modelId, name: m.name, description: m.description }));
+}
+
+export function modesToView(modes: SessionModes | null | undefined): ModeView[] {
+  return (modes?.availableModes ?? []).map((m) => ({ id: m.id, name: m.name, description: m.description }));
 }

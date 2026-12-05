@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 import { AcpClient } from "../acp/client";
+import { cidFilePath, stopContainer } from "../acp/containers";
 import { readCursorContext } from "../acp/cursorStore";
 import {
   expandVars,
@@ -16,17 +17,19 @@ import {
 import { mapAgentPathsInText, type PathMapEntry } from "../acp/paths";
 import type { PermissionMode } from "../acp/permissions";
 import { AcpSession, isAuthError } from "../acp/session";
-import type { PendingQuestion } from "../acp/session";
+import type { PendingPermission, PendingQuestion, PermissionDecision } from "../acp/session";
 import { ChildProcessTransport } from "../acp/transport";
 import type { Transport } from "../acp/transport";
 import type {
   AcpMcpServer,
   AuthMethod,
+  AvailableCommand,
   ConfigOption,
   ContentBlock,
   PlanEntry,
   PromptUsage,
   SessionModels,
+  SessionModes,
   SessionUpdate,
   ToolCallContent,
   ToolKind,
@@ -47,10 +50,23 @@ import type {
   UsageView,
   WebviewState,
 } from "../webview/protocol";
-import { configToView, modelsToView } from "../webview/protocol";
+import { configToView, modesToView, modelsToView } from "../webview/protocol";
+import type { CommandView } from "../webview/protocol";
 import { ChatStore } from "./store";
 import type { StoredChat } from "./store";
 import { titleFromText } from "./titles";
+
+const LAST_MODELS_KEY = "acpChat.lastModels";
+
+function commandsToView(commands: AvailableCommand[] | undefined): CommandView[] {
+  return (commands ?? [])
+    .filter((command) => typeof command?.name === "string" && command.name !== "")
+    .map((command) => ({
+      name: command.name,
+      description: command.description,
+      hint: command.input?.hint ?? undefined,
+    }));
+}
 
 export interface AgentProfile {
   id: string;
@@ -117,9 +133,14 @@ interface ChatRuntime {
   currentThoughtId?: string | null;
   planItemId?: string | null;
   pendingQuestions: Map<string, (answer: QuestionAnswer) => void>;
+  pendingPermissions: Map<string, (decision: PermissionDecision) => void>;
   configOptions?: ConfigOption[] | null;
   models?: SessionModels | null;
   currentModelId?: string | null;
+  modes?: SessionModes | null;
+  commands?: AvailableCommand[];
+  /** Docker cidfile for a hostBash (containerized Cursor) profile. */
+  cidFile?: string;
   starting?: Promise<void>;
   lastSpawn?: number;
   replaying?: boolean;
@@ -246,6 +267,9 @@ export class ChatManager {
         currentModelId: null,
         permissionMode: this.opts.settings().permissionMode,
         queue: [],
+        commands: [],
+        modes: [],
+        currentModeId: null,
         usage: null,
         workspaceRoots: this.workspaceRoots(),
       };
@@ -266,7 +290,10 @@ export class ChatManager {
       models: modelsToView(runtime.models),
       currentModelId: runtime.currentModelId ?? chat.model ?? null,
       permissionMode: this.opts.settings().permissionMode,
-      queue: runtime.queue.map((q) => ({ id: q.id, text: q.text })),
+      queue: runtime.queue.map((q) => ({ id: q.id, text: q.text, context: q.context })),
+      commands: commandsToView(runtime.commands),
+      modes: modeOptions(runtime),
+      currentModeId: runtime.modes?.currentModeId ?? null,
       usage: chat.usage ?? null,
       workspaceRoots: this.workspaceRoots(),
     };
@@ -276,7 +303,7 @@ export class ChatManager {
     return this.opts.workspaceFolders().map((folder) => folder.replace(/\\/g, "/").replace(/\/+$/, ""));
   }
 
-  async createChat(agentId?: string): Promise<string> {
+  async createChat(agentId?: string, sessionId?: string): Promise<string> {
     const now = Date.now();
     const activeAgentId = this.activeId ? this.entries.get(this.activeId)?.chat.agentId : undefined;
     const defaultId = agentId ?? activeAgentId ?? this.defaultAgentId();
@@ -284,12 +311,13 @@ export class ChatManager {
       id: randomUUID(),
       title: "New chat",
       agentId: defaultId,
+      sessionId,
       createdAt: now,
       updatedAt: now,
       items: [],
       draft: "",
       context: [],
-      model: null,
+      model: this.rememberedModel(defaultId),
       config: {},
     };
     this.entries.set(chat.id, this.createEntry(chat));
@@ -542,7 +570,7 @@ export class ChatManager {
       entry.chat.sessionId = undefined;
       entry.chat.usage = undefined;
       entry.runtime.agentUsage = false;
-      entry.chat.model = null;
+      entry.chat.model = this.rememberedModel(target.id);
       entry.chat.config = {};
       entry.runtime.configOptions = null;
       entry.runtime.models = null;
@@ -639,9 +667,11 @@ export class ChatManager {
         entry.chat.model = nextId;
         entry.runtime.currentModelId = nextId;
         if (entry.runtime.models) entry.runtime.models.currentModelId = nextId;
+        this.rememberModel(this.resolveAgent(entry.chat).id, nextId);
       } else {
         entry.chat.model = modelId;
         entry.runtime.currentModelId = modelId;
+        this.rememberModel(this.resolveAgent(entry.chat).id, modelId);
         if (entry.runtime.models) entry.runtime.models.currentModelId = modelId;
         if (modelConfig) modelConfig.currentValue = modelId;
       }
@@ -672,10 +702,17 @@ export class ChatManager {
           entry.chat.model = modelOpt.currentValue;
           entry.runtime.currentModelId = modelOpt.currentValue;
           if (entry.runtime.models) entry.runtime.models.currentModelId = modelOpt.currentValue;
+          this.rememberModel(this.resolveAgent(entry.chat).id, modelOpt.currentValue);
         }
       } else {
         const option = entry.runtime.configOptions?.find((candidate) => candidate.id === configId);
         if (option) option.currentValue = value;
+        if (option && (option.category === "model" || option.id === "model")) {
+          entry.chat.model = value;
+          entry.runtime.currentModelId = value;
+          if (entry.runtime.models) entry.runtime.models.currentModelId = value;
+          this.rememberModel(this.resolveAgent(entry.chat).id, value);
+        }
       }
       this.scheduleSave(entry);
       this.broadcastConfig(entry.chat);
@@ -695,7 +732,52 @@ export class ChatManager {
   private broadcastQueue(chatId: string): void {
     const entry = this.entries.get(chatId);
     if (!entry) return;
-    this.opts.broadcast({ type: "queue", chatId, queue: entry.runtime.queue.map((q) => ({ id: q.id, text: q.text })) });
+    this.opts.broadcast({
+      type: "queue",
+      chatId,
+      queue: entry.runtime.queue.map((q) => ({ id: q.id, text: q.text, context: q.context })),
+    });
+  }
+
+  removeQueueItem(id: string, queueId: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.runtime.queue = entry.runtime.queue.filter((item) => item.id !== queueId);
+    this.broadcastQueue(id);
+  }
+
+  promoteQueueItem(id: string, queueId: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    const index = entry.runtime.queue.findIndex((item) => item.id === queueId);
+    if (index <= 0) return;
+    const [item] = entry.runtime.queue.splice(index, 1);
+    entry.runtime.queue.unshift(item);
+    this.broadcastQueue(id);
+  }
+
+  editQueueItem(id: string, queueId: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    const item = entry.runtime.queue.find((candidate) => candidate.id === queueId);
+    if (!item) return;
+    entry.runtime.queue = entry.runtime.queue.filter((candidate) => candidate.id !== queueId);
+    entry.chat.draft = item.text;
+    entry.chat.context = item.context.map((c) => ({ ...c }));
+    this.broadcastQueue(id);
+    this.opts.broadcast({ type: "draft", chatId: id, draft: entry.chat.draft });
+    this.opts.broadcast({ type: "context", chatId: id, context: entry.chat.context });
+    this.scheduleSave(entry);
+  }
+
+  restoreComposer(id: string, text: string, context: ContextItem[]): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    entry.chat.draft = text;
+    entry.chat.context = (context ?? []).map((c) => ({ ...c }));
+    this.opts.broadcast({ type: "draft", chatId: id, draft: text });
+    this.opts.broadcast({ type: "context", chatId: id, context: entry.chat.context });
+    this.scheduleSave(entry);
   }
 
   private processQueue(id: string): void {
@@ -801,6 +883,7 @@ export class ChatManager {
       runtime: {
         status: "idle",
         pendingQuestions: new Map(),
+        pendingPermissions: new Map(),
         currentModelId: chat.model ?? null,
         queue: [],
       },
@@ -945,11 +1028,20 @@ export class ChatManager {
     runtime.lastSpawn = Date.now();
     this.broadcastStatus(chat.id);
 
+    let cidFile: string | undefined;
+    if (agent.hostBash) {
+      cidFile = cidFilePath(chat.id);
+      await fs.rm(cidFile, { force: true }).catch(() => undefined);
+      runtime.cidFile = cidFile;
+    } else {
+      runtime.cidFile = undefined;
+    }
+
     const transport = new ChildProcessTransport({
       command: agent.command,
       args: agent.args,
       cwd,
-      env: agent.env,
+      env: cidFile ? { ...agent.env, ACP_CHAT_CIDFILE: cidFile } : agent.env,
       onStderr: (line) => {
         logger.info("[stderr] " + line);
         if (runtime.stderrTail) {
@@ -1021,6 +1113,7 @@ export class ChatManager {
       handlers: {
         onUpdate: (update) => this.applyUpdate(entry, update),
         onQuestion: (question) => this.handleQuestion(entry, question),
+        onPermission: (request) => this.handlePermission(entry, request),
         onNotice: (text, level) => this.addNotice(chat, text, level ?? "info"),
         onAuthRequired: (methods) => {
           this.addNotice(chat, "Authentication required", "error");
@@ -1031,6 +1124,14 @@ export class ChatManager {
           runtime.models = models;
           if (models?.currentModelId) runtime.currentModelId = models.currentModelId;
           this.broadcastConfig(chat);
+        },
+        onModes: (modes) => {
+          runtime.modes = modes;
+          this.broadcastModes(chat.id);
+        },
+        onCommands: (commands) => {
+          runtime.commands = commands;
+          this.broadcastCommands(chat.id);
         },
         onOpenUrl: (url) => this.opts.openExternal(url),
       },
@@ -1058,7 +1159,8 @@ export class ChatManager {
     try {
       if (chat.sessionId && session.agentCapabilities?.loadSession) {
         try {
-          runtime.replaying = true;
+          const suppressReplay = chat.items.length > 0;
+          runtime.replaying = suppressReplay;
           let loaded;
           try {
             loaded = await session.loadSession(chat.sessionId);
@@ -1100,6 +1202,7 @@ export class ChatManager {
     this.scheduleSave(entry);
     this.broadcastStatus(chat.id);
     this.refreshCursorUsage(entry);
+    await this.applyRememberedModel(entry);
   }
 
   private async killRuntime(entry: ChatEntry): Promise<void> {
@@ -1114,12 +1217,22 @@ export class ChatManager {
     runtime.hostBashRoute?.unregister();
     runtime.hostBashRoute = undefined;
     this.resolvePendingQuestions(entry, { action: "cancel" });
+    this.resolvePendingPermissions(entry, { outcome: "cancelled" });
     client?.dispose();
+    const cidFile = runtime.cidFile;
+    runtime.cidFile = undefined;
     if (transport) {
       try {
         await transport.kill();
       } catch (err) {
         logger.error("Failed to stop agent process", err);
+      }
+    }
+    if (cidFile) {
+      try {
+        await stopContainer(cidFile);
+      } catch (err) {
+        logger.error("Failed to stop Docker container", err);
       }
     }
   }
@@ -1138,6 +1251,7 @@ export class ChatManager {
     runtime.hostBashRoute?.unregister();
     runtime.hostBashRoute = undefined;
     this.resolvePendingQuestions(entry, { action: "cancel" });
+    this.resolvePendingPermissions(entry, { outcome: "cancelled" });
     if (wasStarting) {
       // spawnRuntime's catch will surface a single clear diagnostic notice.
       return;
@@ -1446,9 +1560,21 @@ export class ChatManager {
         }
         return;
       }
+      case "available_commands_update": {
+        const commands = (update as { availableCommands?: AvailableCommand[] }).availableCommands;
+        runtime.commands = Array.isArray(commands) ? commands : [];
+        this.broadcastCommands(chat.id);
+        return;
+      }
+      case "current_mode_update": {
+        const modeId = (update as { currentModeId?: string }).currentModeId;
+        if (typeof modeId === "string" && runtime.modes) {
+          runtime.modes = { ...runtime.modes, currentModeId: modeId };
+          this.broadcastModes(chat.id);
+        }
+        return;
+      }
       case "user_message_chunk":
-      case "available_commands_update":
-      case "current_mode_update":
         logger.info("[update] " + update.sessionUpdate);
         return;
       default:
@@ -1576,6 +1702,139 @@ export class ChatManager {
     return result;
   }
 
+  private handlePermission(entry: ChatEntry, pending: PendingPermission): Promise<PermissionDecision> {
+    if (this.entries.get(entry.chat.id) !== entry) {
+      return Promise.resolve({ outcome: "cancelled" });
+    }
+    const { chat, runtime } = entry;
+    const item: ChatItem = {
+      kind: "permission",
+      id: randomUUID(),
+      permission: {
+        permissionId: pending.permissionId,
+        title: pending.title,
+        message: pending.message,
+        toolKind: pending.toolKind,
+        locations: pending.locations,
+        diffs: pending.diffs,
+        options: pending.options.map((option) => ({
+          optionId: option.optionId,
+          name: option.name,
+          kind: option.kind,
+        })),
+        resolved: false,
+      },
+    };
+    chat.items.push(item);
+    this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
+    this.scheduleSave(entry);
+    return new Promise<PermissionDecision>((resolve) => {
+      runtime.pendingPermissions.set(pending.permissionId, resolve);
+    });
+  }
+
+  answerPermission(
+    id: string,
+    permissionId: string,
+    outcome: "selected" | "cancelled",
+    optionId?: string,
+  ): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    const resolver = entry.runtime.pendingPermissions.get(permissionId);
+    entry.runtime.pendingPermissions.delete(permissionId);
+    const item = entry.chat.items.find(
+      (candidate): candidate is Extract<ChatItem, { kind: "permission" }> =>
+        candidate.kind === "permission" && candidate.permission.permissionId === permissionId,
+    );
+    if (item) {
+      item.permission.resolved = true;
+      this.opts.broadcast({
+        type: "itemPatched",
+        chatId: id,
+        id: item.id,
+        patch: { permission: { ...item.permission } },
+      });
+    }
+    this.scheduleSave(entry);
+    if (resolver) resolver({ outcome, optionId });
+  }
+
+  async setMode(id: string, modeId: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    try {
+      await this.ensureRuntime(entry);
+    } catch {
+      return;
+    }
+    const session = entry.runtime.session;
+    if (!session) return;
+    try {
+      await session.setMode(modeId);
+      if (entry.runtime.modes) entry.runtime.modes = { ...entry.runtime.modes, currentModeId: modeId };
+      this.broadcastModes(id);
+    } catch (err) {
+      this.addNotice(entry.chat, "Failed to set mode: " + errorMessage(err), "error");
+    }
+  }
+
+  async listSessions(id: string, requestId: number, cursor?: string): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry) {
+      this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
+      return;
+    }
+    try {
+      await this.ensureRuntime(entry);
+    } catch {
+      this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
+      return;
+    }
+    const session = entry.runtime.session;
+    if (!session) {
+      this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
+      return;
+    }
+    const vars = { workspaceFolder: this.opts.workspaceFolders()[0] ?? process.cwd() };
+    const agent = this.resolveAgent(entry.chat);
+    const agentCwd = agent.agentCwd ? expandVars(agent.agentCwd, vars) : expandVars(agent.cwd, vars);
+    try {
+      const result = await session.listSessions(agentCwd, cursor);
+      if (!result) {
+        this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
+        return;
+      }
+      const sessions = (result.sessions ?? []).map((item) => ({
+        sessionId: item.sessionId,
+        title: item.title && item.title !== "" ? item.title : item.sessionId.slice(0, 8),
+        updatedAt: item.updatedAt,
+      }));
+      this.opts.broadcast({
+        type: "sessionList",
+        requestId,
+        sessions,
+        nextCursor: result.nextCursor ?? undefined,
+      });
+    } catch (err) {
+      logger.info("session/list failed: " + errorMessage(err));
+      this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
+    }
+  }
+
+  async openListedSession(chatId: string, sessionId: string): Promise<void> {
+    const entry = this.entries.get(chatId);
+    if (!entry) return;
+    const hasUser = entry.chat.items.some((item) => item.kind === "user");
+    if (hasUser) {
+      await this.createChat(entry.chat.agentId, sessionId);
+      return;
+    }
+    entry.chat.sessionId = sessionId;
+    entry.chat.items = [];
+    await this.reconnect(chatId);
+  }
+
   private handleQuestion(entry: ChatEntry, pending: PendingQuestion): Promise<QuestionAnswer> {
     if (this.entries.get(entry.chat.id) !== entry) {
       return Promise.resolve({ action: "cancel" });
@@ -1608,6 +1867,17 @@ export class ChatManager {
           chatId: entry.chat.id,
           id: item.id,
           patch: { question: { ...item.question } },
+        });
+      }
+    }
+    for (const item of entry.chat.items) {
+      if (item.kind === "permission" && !item.permission.resolved) {
+        item.permission.resolved = true;
+        this.opts.broadcast({
+          type: "itemPatched",
+          chatId: entry.chat.id,
+          id: item.id,
+          patch: { permission: { ...item.permission } },
         });
       }
     }
@@ -1743,6 +2013,73 @@ export class ChatManager {
     this.opts.broadcast({ type: "tabs", tabs: this.getTabs(), activeId: this.activeId });
   }
 
+  private resolvePendingPermissions(entry: ChatEntry, decision: PermissionDecision): void {
+    const resolvers = [...entry.runtime.pendingPermissions.values()];
+    entry.runtime.pendingPermissions.clear();
+    for (const resolve of resolvers) {
+      try {
+        resolve(decision);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private async applyRememberedModel(entry: ChatEntry): Promise<void> {
+    const wanted = entry.chat.model;
+    if (!wanted) return;
+    const models = entry.runtime.models?.availableModels ?? [];
+    const config = entry.runtime.configOptions?.find((c) => c.category === "model" || c.id === "model");
+    const known =
+      models.some((model) => model.modelId === wanted) ||
+      (config?.options.some((option) => option.value === wanted) ?? false);
+    if (!known) {
+      entry.chat.model = null;
+      this.scheduleSave(entry);
+      return;
+    }
+    const current = config?.currentValue ?? entry.runtime.currentModelId;
+    if (current === wanted) {
+      this.rememberModel(this.resolveAgent(entry.chat).id, wanted);
+      return;
+    }
+    try {
+      await this.setModel(entry.chat.id, wanted);
+    } catch (err) {
+      this.addNotice(entry.chat, "Failed to set model: " + errorMessage(err), "error");
+    }
+  }
+
+  private rememberedModel(agentId: string | undefined): string | null {
+    if (!agentId) return null;
+    const map = this.opts.context.workspaceState.get<Record<string, string>>(LAST_MODELS_KEY);
+    const value = map?.[agentId];
+    return typeof value === "string" && value !== "" ? value : null;
+  }
+
+  private rememberModel(agentId: string, modelId: string): void {
+    const map = { ...(this.opts.context.workspaceState.get<Record<string, string>>(LAST_MODELS_KEY) ?? {}) };
+    map[agentId] = modelId;
+    void this.opts.context.workspaceState.update(LAST_MODELS_KEY, map);
+  }
+
+  private broadcastCommands(chatId: string): void {
+    const entry = this.entries.get(chatId);
+    if (!entry) return;
+    this.opts.broadcast({ type: "commands", chatId, commands: commandsToView(entry.runtime.commands) });
+  }
+
+  private broadcastModes(chatId: string): void {
+    const entry = this.entries.get(chatId);
+    if (!entry) return;
+    this.opts.broadcast({
+      type: "modes",
+      chatId,
+      modes: modeOptions(entry.runtime),
+      currentModeId: entry.runtime.modes?.currentModeId ?? null,
+    });
+  }
+
   private broadcastConfig(chat: StoredChat): void {
     const entry = this.entries.get(chat.id);
     if (!entry) return;
@@ -1800,4 +2137,11 @@ export class ChatManager {
   private persistTabsSoon(): void {
     void this.persistTabs().catch((err: unknown) => logger.error("Failed to persist tabs", err));
   }
+}
+
+/** Session modes are a fallback when the agent did not advertise a mode config option. */
+function modeOptions(runtime: ChatRuntime): ReturnType<typeof modesToView> {
+  const hasModeConfig = (runtime.configOptions ?? []).some((option) => option.category === "mode" || option.id === "mode");
+  if (hasModeConfig) return [];
+  return modesToView(runtime.modes);
 }

@@ -14,9 +14,13 @@ import type {
   PermissionOption,
   PlanEntry,
   PromptResponse,
+  AvailableCommand,
   SessionInfoResponse,
+  SessionListResult,
+  SessionModes,
   SessionModels,
   SessionUpdate,
+  ToolKind,
 } from "./types";
 import { PROTOCOL_VERSION } from "./types";
 import { AcpClient, JsonRpcError } from "./client";
@@ -33,12 +37,30 @@ export interface PendingQuestion {
   allowFreeform?: boolean;
 }
 
+export interface PendingPermission {
+  permissionId: string;
+  title: string;
+  message?: string;
+  toolKind?: string;
+  options: PermissionOption[];
+  locations: { path: string; line?: number }[];
+  diffs: { path: string; oldText: string; newText: string }[];
+}
+
+export interface PermissionDecision {
+  outcome: "selected" | "cancelled";
+  optionId?: string;
+}
+
 export interface SessionHandlers {
   onUpdate(update: SessionUpdate): void;
   onQuestion(q: PendingQuestion): Promise<QuestionAnswer>;
+  onPermission(request: PendingPermission): Promise<PermissionDecision>;
   onNotice(text: string, level?: "info" | "error"): void;
   onAuthRequired(methods: AuthMethod[]): void;
   onConfig(configOptions: ConfigOption[] | null, models: SessionModels | null): void;
+  onModes(modes: SessionModes | null): void;
+  onCommands(commands: AvailableCommand[]): void;
   onOpenUrl(url: string): void;
 }
 
@@ -81,7 +103,7 @@ export class AcpSession {
           session: { compaction: {} },
           _meta: { parameterizedModelPicker: true },
         },
-        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.4.0" },
+        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.5.0" },
         _meta: { "terminal-auth": true, parameterizedModelPicker: true },
       },
       REQUEST_TIMEOUT_MS
@@ -103,7 +125,7 @@ export class AcpSession {
     if (response.sessionId !== undefined) {
       this.sessionId = response.sessionId;
     }
-    this.opts.handlers.onConfig(response.configOptions ?? null, response.models ?? null);
+    this.publishSessionInfo(response);
     return response;
   }
 
@@ -117,8 +139,30 @@ export class AcpSession {
       REQUEST_TIMEOUT_MS
     );
     this.sessionId = response.sessionId ?? sessionId;
-    this.opts.handlers.onConfig(response.configOptions ?? null, response.models ?? null);
+    this.publishSessionInfo(response);
     return response;
+  }
+
+  private publishSessionInfo(response: SessionInfoResponse): void {
+    this.opts.handlers.onConfig(response.configOptions ?? null, response.models ?? null);
+    this.opts.handlers.onModes(response.modes ?? null);
+    if (Array.isArray(response.availableCommands)) this.opts.handlers.onCommands(response.availableCommands);
+  }
+
+  async setMode(modeId: string): Promise<void> {
+    const sessionId = this.requireSessionId();
+    await this.client.request("session/set_mode", { sessionId, modeId });
+  }
+
+  async listSessions(cwd: string, cursor?: string): Promise<SessionListResult | null> {
+    try {
+      const params: { cwd: string; cursor?: string } = { cwd };
+      if (cursor) params.cursor = cursor;
+      return await this.client.request<SessionListResult>("session/list", params, REQUEST_TIMEOUT_MS);
+    } catch (err) {
+      if (err instanceof JsonRpcError && err.code === -32601) return null;
+      throw err;
+    }
   }
 
   async prompt(blocks: ContentBlock[]): Promise<PromptResponse> {
@@ -196,10 +240,19 @@ export class AcpSession {
     return this.sessionId;
   }
 
-  private handleRequestPermission(params: any): unknown {
+  private async handleRequestPermission(params: any): Promise<unknown> {
     const options: PermissionOption[] = Array.isArray(params?.options) ? params.options : [];
-    const toolKind = params?.toolCall?.kind;
-    const option = selectPermission(this.opts.permissionMode, options, toolKind);
+    const toolCall = params?.toolCall;
+    const toolKind = typeof toolCall?.kind === "string" ? toolCall.kind : undefined;
+    if (this.opts.permissionMode === "ask") {
+      const decision = await this.opts.handlers.onPermission(permissionFromParams(params, options));
+      if (decision.outcome !== "selected" || !decision.optionId) {
+        return { outcome: { outcome: "cancelled" } };
+      }
+      return { outcome: { outcome: "selected", optionId: decision.optionId } };
+    }
+    const known = toolKind !== undefined && KNOWN_TOOL_KINDS.has(toolKind) ? (toolKind as ToolKind) : undefined;
+    const option = selectPermission(this.opts.permissionMode, options, known);
     return option
       ? { outcome: { outcome: "selected", optionId: option.optionId } }
       : { outcome: { outcome: "cancelled" } };
@@ -354,4 +407,43 @@ export function isAuthError(err: unknown): boolean {
   if (err instanceof JsonRpcError && err.code === -32000) return true;
   const text = errorText(err);
   return text.includes("auth_required") || text.includes("auth");
+}
+
+const KNOWN_TOOL_KINDS = new Set<string>(["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other"]);
+
+function permissionFromParams(params: any, options: PermissionOption[]): PendingPermission {
+  const toolCall = params?.toolCall;
+  const locations = Array.isArray(toolCall?.locations)
+    ? toolCall.locations
+        .filter((loc: { path?: unknown }) => typeof loc?.path === "string")
+        .map((loc: { path: string; line?: number | null }) => ({
+          path: loc.path,
+          line: typeof loc.line === "number" ? loc.line : undefined,
+        }))
+    : [];
+  const diffs: PendingPermission["diffs"] = [];
+  if (Array.isArray(toolCall?.content)) {
+    for (const block of toolCall.content) {
+      if (block?.type === "diff" && typeof block.path === "string") {
+        diffs.push({
+          path: block.path,
+          oldText: typeof block.oldText === "string" ? block.oldText : "",
+          newText: typeof block.newText === "string" ? block.newText : "",
+        });
+      }
+    }
+  }
+  const description = typeof params?.description === "string" ? params.description : undefined;
+  const message =
+    description ??
+    (typeof toolCall?.rawInput === "string" ? toolCall.rawInput : undefined);
+  return {
+    permissionId: randomUUID(),
+    title: typeof toolCall?.title === "string" && toolCall.title !== "" ? toolCall.title : "Разрешение",
+    message,
+    toolKind: typeof toolCall?.kind === "string" ? toolCall.kind : undefined,
+    options,
+    locations,
+    diffs,
+  };
 }

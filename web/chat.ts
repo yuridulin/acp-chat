@@ -5,6 +5,7 @@ import type {
   ChatItem,
   ChatStatus,
   ContextItem,
+  PermissionRequest,
   Question,
   QuestionAnswer,
   QuestionField,
@@ -28,19 +29,26 @@ export interface UiActions {
   selectTab(chatId: string): void;
   renameTab(chatId: string, title: string): void;
   answerQuestion(chatId: string, questionId: string, answer: QuestionAnswer): void;
+  answerPermission(chatId: string, permissionId: string, outcome: "selected" | "cancelled", optionId?: string): void;
   setAgent(chatId: string, agentId: string): void;
   setModel(chatId: string, modelId: string): void;
   setConfig(chatId: string, configId: string, value: string): void;
+  setMode(chatId: string, modeId: string): void;
   openFile(path: string, line?: number): void;
   openDiff(path: string, oldText: string, newText: string): void;
   openUrl(url: string): void;
   openSettings(): void;
   removeContext(chatId: string, index: number): void;
-  addContextRequest(kind: "file" | "folder" | "selection" | "problem"): void;
+  addContextRequest(kind: "file" | "folder" | "selection" | "problem" | "git" | "terminal"): void;
+  addFileRange(chatId: string, path: string, line: number, endLine: number): void;
   searchFiles(requestId: number, query: string): void;
   dropFiles(chatId: string, paths: string[]): void;
   addImage(chatId: string, data: string, mimeType: string, label: string): void;
   clearQueue(chatId: string): void;
+  removeQueue(chatId: string, queueId: string): void;
+  promoteQueue(chatId: string, queueId: string): void;
+  editQueue(chatId: string, queueId: string): void;
+  restoreComposer(chatId: string, text: string, context: ContextItem[]): void;
   draft(chatId: string, text: string): void;
   reconnect(chatId: string): void;
   copy(text: string): void;
@@ -164,6 +172,7 @@ function finishThought(thought: HTMLElement): void {
   if (thought.dataset.streaming !== "true") return;
   const body = thought.querySelector<HTMLElement>(".chat-md");
   if (body) flushStream(body);
+  const wasOpen = thought.dataset.open === "true";
   thought.dataset.streaming = "false";
   const label = thought.querySelector<HTMLElement>(".thought-label");
   const meta = thought.querySelector<HTMLElement>(".thought-time");
@@ -173,13 +182,71 @@ function finishThought(thought: HTMLElement): void {
   }
   if (meta) meta.textContent = thoughtDuration(thought);
   thoughtStarts.delete(thought);
+  if (!wasOpen) animateThought(thought, false);
+}
+
+function prefersReducedMotion(): boolean {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/** Height animation so a tall reasoning block closes instead of jumping. */
+function animateThought(thought: HTMLElement, open: boolean): void {
+  const body = thought.querySelector<HTMLElement>(".chat-md");
+  const head = thought.querySelector<HTMLElement>(".chat-thought-head");
+  if (!body) return;
+  thought.dataset.open = String(open);
+  head?.setAttribute("aria-expanded", String(open));
+  if (prefersReducedMotion()) {
+    body.style.height = "";
+    body.style.transition = "";
+    body.style.maxHeight = "";
+    return;
+  }
+  body.style.overflow = "clip";
+  body.style.maxHeight = "none";
+  const from = body.getBoundingClientRect().height;
+  body.style.height = "auto";
+  const target = open ? body.scrollHeight : 0;
+  body.style.height = `${from}px`;
+  void body.offsetHeight;
+  body.style.transition = "height 180ms ease-out";
+  body.style.height = `${target}px`;
+  const done = (): void => {
+    body.style.transition = "";
+    body.style.height = "";
+    body.style.maxHeight = "";
+    body.removeEventListener("transitionend", done);
+  };
+  body.addEventListener("transitionend", done);
 }
 
 /** Ends every live "thinking…" indicator (next step started or the run finished). */
+function isLiveElement(el: HTMLElement): boolean {
+  if (el.dataset.streaming === "true" || el.dataset.status === "running" || el.dataset.live === "true") return true;
+  return el.querySelector('[data-streaming="true"], [data-status="running"]') !== null;
+}
+
+/** Completed history can skip layout; the live tail stays in normal flow. */
+function refreshSettled(container: HTMLElement): void {
+  const kids = Array.from(container.children).filter((el): el is HTMLElement => el instanceof HTMLElement);
+  let tailStart = kids.length;
+  for (let i = kids.length - 1; i >= 0; i--) {
+    if (!isLiveElement(kids[i])) break;
+    tailStart = i;
+  }
+  for (let i = 0; i < kids.length; i++) {
+    kids[i].classList.toggle("chat-settled", i < tailStart);
+  }
+}
+
 export function settleStreaming(container: HTMLElement): void {
   container.querySelectorAll<HTMLElement>('.chat-thought[data-streaming="true"]').forEach(finishThought);
+  container.querySelectorAll<HTMLElement>('.chat-assistant[data-streaming="true"]').forEach((el) => {
+    el.dataset.streaming = "false";
+  });
   container.querySelectorAll<HTMLElement>(".chat-md").forEach(flushStream);
   settleExplore(container);
+  refreshSettled(container);
 }
 
 // ------------------------------------------------- explore groups (reads + searches)
@@ -359,6 +426,10 @@ function contextIcon(kind: ContextItem["kind"]): IconName {
       return "code";
     case "problem":
       return "warning";
+    case "git":
+      return "diff";
+    case "terminal":
+      return "terminal";
     default:
       return "file";
   }
@@ -478,6 +549,7 @@ export function renderList(
   }
 
   hookLinks(container, actions);
+  refreshSettled(container);
 }
 
 export function appendItem(container: HTMLElement, item: ChatItem, actions: UiActions): void {
@@ -496,6 +568,7 @@ export function appendItem(container: HTMLElement, item: ChatItem, actions: UiAc
     container.append(node);
   }
   hookLinks(container, actions);
+  refreshSettled(container);
 }
 
 export function updateItem(container: HTMLElement, item: ChatItem, appendText?: string): void {
@@ -506,9 +579,15 @@ export function updateItem(container: HTMLElement, item: ChatItem, appendText?: 
     return;
   }
 
+  if (item.kind === "tool" && patchTool(current, item)) {
+    refreshSettled(container);
+    return;
+  }
+
   if (appendText !== undefined && (item.kind === "assistant" || item.kind === "thought")) {
     const body = current.querySelector<HTMLElement>(".chat-md");
     if (body !== null) {
+      if (item.kind === "assistant") current.dataset.streaming = "true";
       if (item.kind === "thought" && current.dataset.streaming !== "true") {
         current.dataset.streaming = "true";
         if (!thoughtStarts.has(current)) thoughtStarts.set(current, Date.now());
@@ -519,6 +598,7 @@ export function updateItem(container: HTMLElement, item: ChatItem, appendText?: 
         }
       }
       scheduleStreamRender(body, item.text);
+      refreshSettled(container);
       return;
     }
   }
@@ -531,6 +611,7 @@ export function updateItem(container: HTMLElement, item: ChatItem, appendText?: 
   const group = next.closest<HTMLElement>(".chat-explore");
   if (group !== null) refreshExploreGroup(group);
   hookLinks(container, actions);
+  refreshSettled(container);
 }
 
 export function removeItem(container: HTMLElement, id: string): void {
@@ -543,6 +624,7 @@ export function removeItem(container: HTMLElement, id: string): void {
     if (group.querySelector(".chat-explore-body")?.childElementCount === 0) group.remove();
     else refreshExploreGroup(group);
   }
+  refreshSettled(container);
 }
 
 function findItem(container: HTMLElement, id: string): HTMLElement | undefined {
@@ -594,9 +676,9 @@ function createItem(
 ): HTMLElement {
   switch (item.kind) {
     case "user":
-      return createUser(item, actions);
+      return createUser(item, chatId, actions);
     case "assistant":
-      return createAssistant(item, actions);
+      return createAssistant(item, actions, live);
     case "thought":
       return createThought(item, live);
     case "tool":
@@ -605,6 +687,8 @@ function createItem(
       return createPlan(item);
     case "question":
       return createQuestion(item.id, item.question, chatId, actions);
+    case "permission":
+      return createPermission(item.id, item.permission, chatId, actions);
     case "notice":
       return createNotice(item);
     case "compaction":
@@ -614,6 +698,7 @@ function createItem(
 
 function createUser(
   item: Extract<ChatItem, { kind: "user" }>,
+  chatId: string,
   actions: UiActions,
 ): HTMLElement {
   const turn = element("div", "chat-human");
@@ -621,9 +706,10 @@ function createUser(
 
   const bubble = element("div", "chat-human-bubble");
 
-  if (item.context.length > 0) {
-    const images = item.context.filter((c) => c.kind === "image" && c.data !== undefined);
-    const others = item.context.filter((c) => !(c.kind === "image" && c.data !== undefined));
+  const context = item.context ?? [];
+  if (context.length > 0) {
+    const images = context.filter((c) => c.kind === "image" && c.data !== undefined);
+    const others = context.filter((c) => !(c.kind === "image" && c.data !== undefined));
 
     if (images.length > 0) {
       const thumbs = element("div", "chat-human-thumbs");
@@ -662,7 +748,13 @@ function createUser(
   copy.append(icon("copy"));
   copy.addEventListener("click", () => actions.copy(item.text));
 
-  row.append(body, copy);
+  const edit = button("icon-btn chat-human-edit");
+  edit.title = "Изменить";
+  edit.setAttribute("aria-label", "Изменить");
+  edit.append(icon("edit"));
+  edit.addEventListener("click", () => actions.restoreComposer(chatId, item.text, context));
+
+  row.append(body, edit, copy);
   bubble.append(row);
   turn.append(bubble);
 
@@ -672,9 +764,11 @@ function createUser(
 function createAssistant(
   item: Extract<ChatItem, { kind: "assistant" }>,
   actions: UiActions,
+  streaming: boolean,
 ): HTMLElement {
   const wrap = element("div", "chat-assistant");
   wrap.dataset.id = item.id;
+  wrap.dataset.streaming = String(streaming);
   const body = markdownNode(item.text);
   wrap.append(body);
 
@@ -705,9 +799,7 @@ function createThought(item: Extract<ChatItem, { kind: "thought" }>, live: boole
   const label = span(live ? "thought-label shimmer" : "thought-label", live ? "Размышляю…" : "Размышления");
   head.append(label, span("thought-time", ""), icon("chevronRight", "thought-chevron"));
   head.addEventListener("click", () => {
-    const next = wrap.dataset.open !== "true";
-    wrap.dataset.open = String(next);
-    head.setAttribute("aria-expanded", String(next));
+    animateThought(wrap, wrap.dataset.open !== "true");
   });
 
   const body = markdownNode(item.text);
@@ -798,12 +890,86 @@ function isHostBashTool(item: ToolItem): boolean {
   return /\bhost_bash\b/i.test(item.title);
 }
 
+function toolShape(item: ToolItem): string {
+  const running = toolStatusValue(item.status) === "running";
+  if (item.toolKind === "execute" || isHostBashTool(item)) {
+    return "shell:" + (toolOutput(item) === "" ? "empty" : "out");
+  }
+  if (isEditKind(item.toolKind)) {
+    return item.content.some((c) => c.type === "diff") ? "edit:diff" : "edit:plain";
+  }
+  if (item.toolKind === "read") return "read";
+  if (item.toolKind === "search") return "search:" + (running ? "run" : "done");
+  const hasBody =
+    (item.rawInput ?? "").trim() !== "" && item.rawInput?.trim() !== "{}" ||
+    toolOutput(item) !== "" ||
+    item.content.some((c) => c.type === "diff") ||
+    item.locations.length > 0;
+  return "step:" + (hasBody ? "body" : "line");
+}
+
+/** Status and output stay on the existing card. A new shape (first diff, first shell output) rebuilds. */
+function patchTool(current: HTMLElement, item: ToolItem): boolean {
+  const shape = toolShape(item);
+  if (current.dataset.shape !== shape) return false;
+  const status = toolStatusValue(item.status);
+  current.dataset.status = status;
+  const running = status === "running";
+  const verb = current.querySelector<HTMLElement>(".chat-step-verb, .chat-edit-verb");
+  if (verb && item.toolKind !== "other") {
+    verb.textContent = toolVerb(item.toolKind, running);
+    verb.classList.toggle("shimmer", running);
+  }
+  const preview = current.querySelector<HTMLElement>(".chat-shell-out");
+  if (preview) {
+    const out = toolOutput(item);
+    preview.textContent = out;
+    preview.hidden = out === "";
+    if (running && current.dataset.open !== "true") preview.scrollTop = preview.scrollHeight;
+  }
+  const state = current.querySelector<HTMLElement>(".chat-card-state");
+  if (state) {
+    state.replaceChildren();
+    if (running) state.append(element("span", "chat-spinner"));
+    else if (status === "error") state.append(icon("warning", "chat-card-err"));
+  }
+  const row = current.querySelector<HTMLElement>(":scope > .chat-step-row, :scope > .chat-card-head-row");
+  const existingErr = row?.querySelector<HTMLElement>(":scope > .chat-step-err");
+  if (status === "error" && !existingErr && !state && row) row.append(errorMark(item));
+  if (status !== "error" && existingErr) existingErr.remove();
+  if (shape === "edit:diff") {
+    const stats = current.querySelector<HTMLElement>(".diff-stats");
+    let added = 0;
+    let removed = 0;
+    for (const content of item.content) {
+      if (content.type !== "diff") continue;
+      for (const rowLine of diffLines(content.oldText, content.newText)) {
+        if (rowLine.type === "add") added++;
+        else if (rowLine.type === "del") removed++;
+      }
+    }
+    if (stats) {
+      stats.replaceChildren();
+      if (added > 0) stats.append(span("diff-stat-add", `+${added}`));
+      if (removed > 0) stats.append(span("diff-stat-del", `-${removed}`));
+    }
+  }
+  return true;
+}
+
 function createTool(item: ToolItem, actions: UiActions, open: Set<string>): HTMLElement {
-  if (item.toolKind === "execute" || isHostBashTool(item)) return createShellTool(item, open);
-  if (isEditKind(item.toolKind)) return createEditTool(item, actions, open);
-  if (item.toolKind === "read") return createReadTool(item, actions);
-  if (item.toolKind === "search") return createSearchTool(item, actions, open);
-  return createStepTool(item, actions, open);
+  const node =
+    item.toolKind === "execute" || isHostBashTool(item)
+      ? createShellTool(item, open)
+      : isEditKind(item.toolKind)
+        ? createEditTool(item, actions, open)
+        : item.toolKind === "read"
+          ? createReadTool(item, actions)
+          : item.toolKind === "search"
+            ? createSearchTool(item, actions, open)
+            : createStepTool(item, actions, open);
+  node.dataset.shape = toolShape(item);
+  return node;
 }
 
 function stepShell(item: ToolItem): { wrap: HTMLElement; row: HTMLElement; status: "running" | "error" | "done" } {
@@ -1341,6 +1507,106 @@ function highlightJson(raw: string): string {
 }
 
 // ---------------------------------------------------------------- questions
+
+function createPermission(
+  itemId: string,
+  permission: PermissionRequest,
+  chatId: string,
+  actions: UiActions,
+): HTMLElement {
+  const card = element("div", "chat-question chat-permission");
+  card.dataset.id = itemId;
+  const head = element("div", "question-head");
+  head.append(span("question-title", permission.title));
+  if (permission.resolved) head.append(span("question-resolved", "Отвечено"));
+  card.append(head);
+  if (permission.message) {
+    const message = element("div", "question-message");
+    message.textContent = permission.message;
+    card.append(message);
+  }
+  for (const location of permission.locations) {
+    const link = button("file-link");
+    link.textContent = location.line ? `${location.path}:${location.line}` : location.path;
+    link.addEventListener("click", () => actions.openFile(location.path, location.line));
+    card.append(link);
+  }
+  for (const diff of permission.diffs) {
+    card.append(diffView({ type: "diff", ...diff }, actions, true));
+  }
+  if (permission.resolved) {
+    disable(card);
+    return card;
+  }
+  const row = element("div", "question-actions");
+  let focused = false;
+  for (const option of permission.options) {
+    const allow = option.kind.startsWith("allow");
+    const btn = button(allow ? "btn btn-sm btn-primary" : "btn btn-sm btn-danger-solid", option.name);
+    if (allow && !focused) {
+      focused = true;
+      queueMicrotask(() => btn.focus());
+    }
+    btn.addEventListener("click", () => {
+      disable(card);
+      permission.resolved = true;
+      if (!head.querySelector(".question-resolved")) head.append(span("question-resolved", "Отвечено"));
+      actions.answerPermission(chatId, permission.permissionId, "selected", option.optionId);
+    });
+    row.append(btn);
+  }
+  card.append(row);
+  card.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    disable(card);
+    permission.resolved = true;
+    const head = card.querySelector(".question-head");
+    if (head && !head.querySelector(".question-resolved")) head.append(span("question-resolved", "Отвечено"));
+    actions.answerPermission(chatId, permission.permissionId, "cancelled");
+  });
+  return card;
+}
+
+export interface TurnDiff {
+  path: string;
+  added: number;
+  removed: number;
+  oldText: string;
+  newText: string;
+}
+
+/** Diffs from the latest user turn, last write per path. */
+export function turnDiffs(items: ChatItem[]): TurnDiff[] {
+  let start = 0;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].kind === "user") {
+      start = i + 1;
+      break;
+    }
+  }
+  const byPath = new Map<string, TurnDiff>();
+  for (const item of items.slice(start)) {
+    if (item.kind !== "tool") continue;
+    for (const content of item.content) {
+      if (content.type !== "diff") continue;
+      let added = 0;
+      let removed = 0;
+      for (const row of diffLines(content.oldText, content.newText)) {
+        if (row.type === "add") added++;
+        else if (row.type === "del") removed++;
+      }
+      byPath.set(content.path, {
+        path: content.path,
+        added,
+        removed,
+        oldText: content.oldText,
+        newText: content.newText,
+      });
+    }
+  }
+  return [...byPath.values()];
+}
 
 function createQuestion(
   itemId: string,

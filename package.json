@@ -2,7 +2,7 @@
   "name": "acp-chat",
   "displayName": "ACP Chat",
   "description": "Chat with any ACP agent (OpenCode, Cursor CLI, and others) in the VS Code sidebar. Local, Docker and remote agents over stdio.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "udulin",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -369,10 +369,11 @@
           "type": "string",
           "enum": [
             "auto",
-            "readOnly"
+            "readOnly",
+            "ask"
           ],
           "default": "auto",
-          "description": "auto: allow tool permissions automatically. readOnly: allow only read/search/think tools, reject the rest."
+          "description": "auto: allow tool permissions automatically. readOnly: allow only read/search/think tools, reject the rest. ask: show a permission card and wait."
         },
         "acpChat.logProtocol": {
           "type": "boolean",

@@ -3,7 +3,7 @@
 
 import type { PermissionOption, ToolKind } from "./types";
 
-export type PermissionMode = "auto" | "readOnly";
+export type PermissionMode = "auto" | "readOnly" | "ask";
 
 const READ_ONLY_KINDS: ToolKind[] = ["read", "search", "think"];
 

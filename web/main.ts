@@ -14,6 +14,8 @@ import {
 import { applyHostDraft, handleFileSearchResults, renderComposer } from "./composer";
 import { renderTabs } from "./tabs";
 import { icon } from "./icons";
+import { openMenu, type MenuItem } from "./popover";
+import type { SessionListEntry } from "../src/webview/protocol";
 
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void };
 const vscode = acquireVsCodeApi();
@@ -28,8 +30,14 @@ interface View {
   composer: HTMLElement;
 }
 let view: View | null = null;
-let stickToBottom = true;
-let scrollFrame = 0;
+let historyAnchor: HTMLElement | null = null;
+let sessionRequest = 0;
+let sessionCursor: string | undefined;
+/** User is parked at the bottom; new transcript growth should stay in view. */
+let following = true;
+/** Scroll events caused by our own scrollTop writes are not user intent. */
+let ignoreScroll = 0;
+const NEAR_BOTTOM = 10;
 
 function post(message: WebviewMessage): void {
   vscode.postMessage(message);
@@ -43,23 +51,80 @@ const actions: UiActions = {
   selectTab: (chatId) => post({ type: "selectTab", chatId }),
   renameTab: (chatId, title) => post({ type: "renameTab", chatId, title }),
   answerQuestion: (chatId, questionId, answer) => post({ type: "answerQuestion", chatId, questionId, answer }),
+  answerPermission: (chatId, permissionId, outcome, optionId) =>
+    post({ type: "answerPermission", chatId, permissionId, outcome, optionId }),
   setAgent: (chatId, agentId) => post({ type: "setAgent", chatId, agentId }),
   setModel: (chatId, modelId) => post({ type: "setModel", chatId, modelId }),
   setConfig: (chatId, configId, value) => post({ type: "setConfig", chatId, configId, value }),
+  setMode: (chatId, modeId) => post({ type: "setMode", chatId, modeId }),
   openFile: (path, line) => post({ type: "openFile", path, line }),
   openDiff: (path, oldText, newText) => post({ type: "openDiff", path, oldText, newText }),
   openUrl: (url) => post({ type: "openUrl", url }),
   openSettings: () => post({ type: "openSettings" }),
   removeContext: (chatId, index) => post({ type: "removeContext", chatId, index }),
   addContextRequest: (kind) => post({ type: "addContextRequest", kind }),
+  addFileRange: (chatId, path, line, endLine) => post({ type: "addFileRange", chatId, path, line, endLine }),
   searchFiles: (requestId, query) => post({ type: "searchFiles", requestId, query }),
   dropFiles: (chatId, paths) => post({ type: "dropFiles", chatId, paths }),
   addImage: (chatId, data, mimeType, label) => post({ type: "addImage", chatId, data, mimeType, label }),
   clearQueue: (chatId) => post({ type: "clearQueue", chatId }),
+  removeQueue: (chatId, queueId) => post({ type: "removeQueue", chatId, queueId }),
+  promoteQueue: (chatId, queueId) => post({ type: "promoteQueue", chatId, queueId }),
+  editQueue: (chatId, queueId) => post({ type: "editQueue", chatId, queueId }),
+  restoreComposer: (chatId, text, context) => post({ type: "restoreComposer", chatId, text, context }),
   draft: (chatId, text) => post({ type: "draft", chatId, text }),
   reconnect: (chatId) => post({ type: "reconnect", chatId }),
   copy: (text) => post({ type: "copy", text }),
 };
+
+function requestSessions(cursor?: string): void {
+  if (!state?.activeId) return;
+  const requestId = ++sessionRequest;
+  sessionCursor = cursor;
+  post({ type: "listSessions", chatId: state.activeId, requestId, cursor });
+}
+
+function relativeTime(iso?: string): string {
+  if (!iso) return "";
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "";
+  const mins = Math.max(0, Math.round((Date.now() - then) / 60000));
+  if (mins < 1) return "только что";
+  if (mins < 60) return `${mins} мин`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} ч`;
+  return `${Math.round(hours / 24)} д`;
+}
+
+function showSessionList(
+  requestId: number,
+  sessions: SessionListEntry[],
+  nextCursor: string | undefined,
+  unsupported: boolean,
+): void {
+  if (requestId !== sessionRequest || !historyAnchor || !state?.activeId) return;
+  const chatId = state.activeId;
+  if (unsupported) {
+    openMenu([{ label: "Агент не отдаёт историю", disabled: true, onSelect: () => undefined }], historyAnchor);
+    return;
+  }
+  const items: MenuItem[] = sessions.map((session) => ({
+    label: session.title,
+    sub: relativeTime(session.updatedAt),
+    onSelect: () => post({ type: "openSession", chatId, sessionId: session.sessionId }),
+  }));
+  if (items.length === 0) {
+    items.push({ label: "Нет сессий", disabled: true, onSelect: () => undefined });
+  }
+  if (nextCursor) {
+    const cursor = nextCursor;
+    items.push({
+      label: "Ещё",
+      onSelect: () => requestSessions(cursor),
+    });
+  }
+  openMenu(items, historyAnchor);
+}
 
 function activeAgentName(s: WebviewState | null): string | undefined {
   if (!s) return undefined;
@@ -71,23 +136,39 @@ function distanceFromBottom(): number {
   if (!view) return 0;
   return view.scroller.scrollHeight - view.scroller.scrollTop - view.scroller.clientHeight;
 }
-function scrollBottom(): void {
-  if (!view) return;
+/** Pin before the next paint. MutationObserver runs after the DOM change and before paint. */
+function pinBottom(): void {
+  if (!view || !following) return;
+  ignoreScroll++;
   view.scroller.scrollTop = view.scroller.scrollHeight;
   updateJump();
+  requestAnimationFrame(() => {
+    ignoreScroll = Math.max(0, ignoreScroll - 1);
+  });
 }
 function updateJump(): void {
   if (!view) return;
   view.jump.hidden = state?.activeId == null || distanceFromBottom() <= 160;
 }
-/** Coalesces scroll work to one layout read per frame. */
-function afterMutate(): void {
-  if (scrollFrame !== 0) return;
-  scrollFrame = requestAnimationFrame(() => {
-    scrollFrame = 0;
-    if (stickToBottom) scrollBottom();
-    else updateJump();
-  });
+function pauseFollow(): void {
+  following = false;
+  updateJump();
+}
+function onTranscriptChange(): void {
+  if (following) pinBottom();
+  else updateJump();
+}
+/** A code block or tool output that can scroll on its own. */
+function nestedScroller(target: EventTarget | null, stop: HTMLElement): HTMLElement | null {
+  let el = target instanceof Element ? target : null;
+  while (el && el !== stop) {
+    if (el instanceof HTMLElement) {
+      const overflow = getComputedStyle(el).overflowY;
+      if ((overflow === "auto" || overflow === "scroll") && el.scrollHeight > el.clientHeight + 1) return el;
+    }
+    el = el.parentElement;
+  }
+  return null;
 }
 
 window.addEventListener("message", (event: MessageEvent) => {
@@ -117,7 +198,7 @@ function apply(message: HostMessage): void {
       if (message.chatId !== state.activeId) return;
       state.items.push(message.item);
       appendItem(view.transcript, message.item, actions);
-      afterMutate();
+      onTranscriptChange();
       return;
     case "itemPatched": {
       if (message.chatId !== state.activeId) return;
@@ -126,7 +207,7 @@ function apply(message: HostMessage): void {
       Object.assign(item as unknown as Record<string, unknown>, message.patch);
       if (message.appendText && "text" in item) (item as { text: string }).text += message.appendText;
       updateItem(view.transcript, item, message.appendText);
-      afterMutate();
+      onTranscriptChange();
       return;
     }
     case "itemRemoved":
@@ -185,6 +266,20 @@ function apply(message: HostMessage): void {
       state.queue = message.queue;
       renderComposer(view.composer, state, actions);
       return;
+    case "commands":
+      if (message.chatId !== state.activeId) return;
+      state.commands = message.commands;
+      renderComposer(view.composer, state, actions);
+      return;
+    case "modes":
+      if (message.chatId !== state.activeId) return;
+      state.modes = message.modes;
+      state.currentModeId = message.currentModeId;
+      renderComposer(view.composer, state, actions);
+      return;
+    case "sessionList":
+      showSessionList(message.requestId, message.sessions, message.nextCursor, message.unsupported === true);
+      return;
     case "usage":
       if (message.chatId !== state.activeId) return;
       state.usage = message.usage;
@@ -200,18 +295,22 @@ function renderAll(): void {
   const switched = view.transcript.dataset.chatId !== (state.activeId ?? "");
   view.transcript.dataset.chatId = state.activeId ?? "";
   renderTabs(view.tabs, state.tabs, state.activeId, actions);
-  const keepScroll = !switched && !stickToBottom ? view.scroller.scrollTop : null;
+  const keepScroll = !switched && !following ? view.scroller.scrollTop : null;
   renderList(view.transcript, state.items, actions, {
     status: state.status,
     agentName: activeAgentName(state),
   });
   renderComposer(view.composer, state, actions);
   if (keepScroll !== null) {
+    ignoreScroll++;
     view.scroller.scrollTop = keepScroll;
+    requestAnimationFrame(() => {
+      ignoreScroll = Math.max(0, ignoreScroll - 1);
+    });
     updateJump();
   } else {
-    stickToBottom = true;
-    scrollBottom();
+    following = true;
+    pinBottom();
   }
 }
 
@@ -226,6 +325,17 @@ function init(): void {
   const headerActions = document.createElement("div");
   headerActions.className = "chat-header-actions";
 
+  const historyBtn = document.createElement("button");
+  historyBtn.type = "button";
+  historyBtn.className = "icon-btn";
+  historyBtn.title = "История сессий";
+  historyBtn.append(icon("chat"));
+  historyBtn.addEventListener("click", () => {
+    historyAnchor = historyBtn;
+    sessionCursor = undefined;
+    requestSessions();
+  });
+
   const addBtn = document.createElement("button");
   addBtn.type = "button";
   addBtn.className = "icon-btn";
@@ -233,7 +343,7 @@ function init(): void {
   addBtn.append(icon("plus"));
   addBtn.addEventListener("click", () => actions.newTab());
 
-  headerActions.append(addBtn);
+  headerActions.append(historyBtn, addBtn);
   header.append(tabs, headerActions);
 
   const scroller = document.createElement("div");
@@ -247,8 +357,8 @@ function init(): void {
   jump.hidden = true;
   jump.append(icon("arrowDown"));
   jump.addEventListener("click", () => {
-    stickToBottom = true;
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+    following = true;
+    pinBottom();
   });
   scroller.append(transcript, jump);
 
@@ -259,14 +369,37 @@ function init(): void {
   view = { tabs, scroller, transcript, jump, composer };
 
   scroller.addEventListener("scroll", () => {
-    stickToBottom = distanceFromBottom() <= 32;
+    if (ignoreScroll > 0) return;
     updateJump();
   }, { passive: true });
-  // User intent wins over auto-follow: any upward wheel/touch detaches immediately.
   scroller.addEventListener("wheel", (event) => {
-    if (event.deltaY < 0) stickToBottom = false;
+    const nested = nestedScroller(event.target, scroller);
+    if (nested) {
+      const atTop = nested.scrollTop <= 0;
+      const atBottom = nested.scrollTop + nested.clientHeight >= nested.scrollHeight - 1;
+      if (event.deltaY < 0 && !atTop) return;
+      if (event.deltaY > 0 && !atBottom) return;
+    }
+    if (event.deltaY < 0) pauseFollow();
   }, { passive: true });
-  const resize = new ResizeObserver(() => { if (stickToBottom) scrollBottom(); });
+  scroller.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const rect = scroller.getBoundingClientRect();
+    if (event.clientX >= rect.right - 14) pauseFollow();
+  });
+  scroller.addEventListener("touchstart", (event) => {
+    if (nestedScroller(event.target, scroller)) return;
+    pauseFollow();
+  }, { passive: true });
+  scroller.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home") pauseFollow();
+  });
+  const mutations = new MutationObserver(() => onTranscriptChange());
+  mutations.observe(transcript, { childList: true, subtree: true, characterData: true });
+  // Images and mermaid change size without a DOM mutation. Only follow while pinned.
+  const resize = new ResizeObserver(() => {
+    if (following) pinBottom();
+  });
   resize.observe(transcript);
 
   post({ type: "ready" });

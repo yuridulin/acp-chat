@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ChatManager } from "../chat/manager";
 import { fileContextFromUri, folderContextFromUri } from "../context/files";
+import { fileRangeContext, gitChangesContext, terminalOutputContext } from "../context/extra";
 import { logger } from "../log";
 import type { FileSearchResult, HostMessage, WebviewMessage, WebviewState } from "./protocol";
 
@@ -150,7 +151,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.manager.removeContext(msg.chatId, msg.index);
         return;
       case "addContextRequest":
+        if (msg.kind === "git" || msg.kind === "terminal") {
+          const chatId = this.manager.getState().activeId;
+          if (!chatId) return;
+          const item = msg.kind === "git" ? await gitChangesContext() : await terminalOutputContext();
+          if (item) this.manager.addContext(chatId, item);
+          else {
+            vscode.window.showInformationMessage(
+              msg.kind === "git" ? "ACP Chat: нет изменений git" : "ACP Chat: нет вывода терминала",
+            );
+          }
+          return;
+        }
         await vscode.commands.executeCommand(CONTEXT_COMMANDS[msg.kind]);
+        return;
+      case "addFileRange": {
+        const item = await fileRangeContext(msg.path, msg.line, msg.endLine);
+        if (item) this.manager.addContext(msg.chatId, item);
+        return;
+      }
+      case "answerPermission":
+        this.manager.answerPermission(msg.chatId, msg.permissionId, msg.outcome, msg.optionId);
+        return;
+      case "setMode":
+        await this.manager.setMode(msg.chatId, msg.modeId);
+        return;
+      case "removeQueue":
+        this.manager.removeQueueItem(msg.chatId, msg.queueId);
+        return;
+      case "promoteQueue":
+        this.manager.promoteQueueItem(msg.chatId, msg.queueId);
+        return;
+      case "editQueue":
+        this.manager.editQueueItem(msg.chatId, msg.queueId);
+        return;
+      case "restoreComposer":
+        this.manager.restoreComposer(msg.chatId, msg.text, msg.context);
+        return;
+      case "listSessions":
+        await this.manager.listSessions(msg.chatId, msg.requestId, msg.cursor);
+        return;
+      case "openSession":
+        await this.manager.openListedSession(msg.chatId, msg.sessionId);
         return;
       case "searchFiles": {
         const files = await this.searchWorkspaceFiles(msg.query);

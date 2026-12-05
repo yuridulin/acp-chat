@@ -2,13 +2,14 @@
 
 import type {
   ChatStatus,
+  CommandView,
   ConfigOptionView,
   ContextItem,
   FileSearchResult,
   ModelView,
   WebviewState,
 } from "../src/webview/protocol";
-import type { UiActions } from "./chat";
+import { turnDiffs, type UiActions } from "./chat";
 import { icon, setIcon, type IconName } from "./icons";
 import { closeFloatingMenu, openMenu, openPopover, positionFloating, type MenuItem } from "./popover";
 import { parseModelValue, matchOption, uniqueBases, paramKeys, paramValues } from "./model-params";
@@ -44,11 +45,15 @@ interface ComposerRefs {
   sendIcon: HTMLElement;
   stop: HTMLButtonElement;
   queueHost: HTMLElement;
+  reviewHost: HTMLElement;
+  slashHint: string;
+  slashName: string;
   reconnect: HTMLButtonElement;
   settingsBtn: HTMLButtonElement;
   draftTimer: number | null;
   lastChatId: string | null;
   mention: MentionState | null;
+  slash: { query: string; selectedIndex: number; popover: HTMLElement | null } | null;
   controlsSignature: string;
 }
 
@@ -63,8 +68,11 @@ export function applyHostDraft(chatId: string, text: string): void {
   const refs = activeComposerRefs;
   if (!refs || refs.chatId !== chatId) return;
   refs.textarea.value = text;
+  const end = text.length;
+  refs.textarea.setSelectionRange(end, end);
   autoGrow(refs.textarea);
   syncSend(refs);
+  refs.textarea.focus();
 }
 
 export function handleFileSearchResults(requestId: number, files: FileSearchResult[]): void {
@@ -106,17 +114,24 @@ export function renderComposer(
   const switchedChat = refs.lastChatId !== state.activeId;
   if (switchedChat) {
     refs.textarea.value = localDrafts.get(activeId) ?? state.draft;
+    refs.slashHint = "";
+    refs.slashName = "";
+    closeSlash(refs);
+    closeMention(refs);
   }
+  if ((state.commands ?? []).length === 0) closeSlash(refs);
   refs.textarea.disabled = activeId === "";
+  const idlePlaceholder = refs.slashHint !== "" ? refs.slashHint : "Опишите задачу… (@ для файлов)";
   refs.textarea.placeholder =
     state.status === "running"
       ? "Добавить уточнение…"
       : state.status === "starting"
         ? "Подключение… можно уже писать задачу"
-        : "Опишите задачу… (@ для файлов)";
+        : idlePlaceholder;
   autoGrow(refs.textarea);
   syncChips(refs);
   renderControls(refs);
+  renderReview(refs);
   renderQueue(refs);
   syncSend(refs);
   paintUsageButton(refs.usage, state.usage);
@@ -187,9 +202,11 @@ function ensure(container: HTMLElement): ComposerRefs {
   toolbar.append(left, right);
   box.append(chips, textarea, toolbar);
 
+  const reviewHost = element("div", "chat-review");
+  reviewHost.hidden = true;
   const queueHost = element("div", "chat-queue");
   queueHost.hidden = true;
-  container.append(queueHost, box);
+  container.append(reviewHost, queueHost, box);
 
   const refs: ComposerRefs = {
     actions: null,
@@ -207,11 +224,15 @@ function ensure(container: HTMLElement): ComposerRefs {
     sendIcon,
     stop,
     queueHost,
+    reviewHost,
+    slashHint: "",
+    slashName: "",
     reconnect,
     settingsBtn,
     draftTimer: null,
     lastChatId: null,
     mention: null,
+    slash: null,
     controlsSignature: "",
   };
 
@@ -225,7 +246,9 @@ function ensure(container: HTMLElement): ComposerRefs {
     autoGrow(textarea);
     syncSend(refs);
     scheduleDraft(refs);
+    checkSlashHint(refs);
     checkMentionTrigger(refs);
+    checkSlashTrigger(refs);
   });
 
   textarea.addEventListener("click", () => checkMentionTrigger(refs));
@@ -238,26 +261,57 @@ function ensure(container: HTMLElement): ComposerRefs {
   });
 
   textarea.addEventListener("keydown", (event) => {
+    if (refs.slash && refs.slash.popover) {
+      const items = slashMatches(refs);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (items.length === 0) return;
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        refs.slash.selectedIndex = (refs.slash.selectedIndex + delta + items.length) % items.length;
+        renderSlashPopover(refs);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        const chosen = items[refs.slash.selectedIndex];
+        if (chosen) {
+          event.preventDefault();
+          acceptSlash(refs, chosen);
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeSlash(refs);
+        return;
+      }
+    }
     if (refs.mention && refs.mention.popover) {
+      const extras = mentionExtras(refs.mention.query);
+      const total = extras.length + refs.mention.files.length;
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        if (refs.mention.files.length > 0) {
-          refs.mention.selectedIndex = (refs.mention.selectedIndex + 1) % refs.mention.files.length;
+        if (total > 0) {
+          refs.mention.selectedIndex = (refs.mention.selectedIndex + 1) % total;
           renderMentionPopover(refs);
         }
         return;
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
-        if (refs.mention.files.length > 0) {
-          refs.mention.selectedIndex =
-            (refs.mention.selectedIndex - 1 + refs.mention.files.length) % refs.mention.files.length;
+        if (total > 0) {
+          refs.mention.selectedIndex = (refs.mention.selectedIndex - 1 + total) % total;
           renderMentionPopover(refs);
         }
         return;
       }
       if (event.key === "Enter" || event.key === "Tab") {
-        const chosen = refs.mention.files[refs.mention.selectedIndex];
+        const index = refs.mention.selectedIndex;
+        if (index < extras.length) {
+          event.preventDefault();
+          acceptMentionExtra(refs, extras[index].kind);
+          return;
+        }
+        const chosen = refs.mention.files[index - extras.length];
         if (chosen) {
           event.preventDefault();
           acceptMention(refs, chosen);
@@ -296,6 +350,31 @@ function detectMention(value: string, cursor: number): { start: number; end: num
   return { start: atPos, end: cursor, query };
 }
 
+interface MentionExtra {
+  kind: "problem" | "git" | "terminal";
+  label: string;
+}
+
+function mentionRange(query: string): { line: number; endLine: number } | null {
+  const match = /#(\d+)(?:-(\d+))?$/.exec(query);
+  if (!match) return null;
+  const line = Number(match[1]);
+  const endLine = match[2] ? Number(match[2]) : line;
+  if (!Number.isFinite(line) || line < 1) return null;
+  return { line, endLine: Math.max(line, endLine) };
+}
+
+function mentionExtras(query: string): MentionExtra[] {
+  const q = query.replace(/#\d+(?:-\d+)?$/, "").toLowerCase();
+  const all: MentionExtra[] = [
+    { kind: "problem", label: "Проблема" },
+    { kind: "git", label: "Git changes" },
+    { kind: "terminal", label: "Вывод терминала" },
+  ];
+  if (q === "") return all;
+  return all.filter((item) => item.label.toLowerCase().includes(q) || item.kind.startsWith(q));
+}
+
 function checkMentionTrigger(refs: ComposerRefs): void {
   const cursor = refs.textarea.selectionStart ?? refs.textarea.value.length;
   const detected = detectMention(refs.textarea.value, cursor);
@@ -314,7 +393,9 @@ function checkMentionTrigger(refs: ComposerRefs): void {
     selectedIndex: 0,
     popover: prevPopover,
   };
-  refs.actions?.searchFiles(requestId, detected.query);
+  const fileQuery = detected.query.replace(/#\d+(?:-\d+)?$/, "");
+  refs.actions?.searchFiles(requestId, fileQuery);
+  renderMentionPopover(refs);
 }
 
 function renderMentionPopover(refs: ComposerRefs): void {
@@ -331,11 +412,27 @@ function renderMentionPopover(refs: ComposerRefs): void {
   pop.replaceChildren();
 
   const header = element("div", "menu-label");
-  header.textContent = mention.query ? `Файлы: @${mention.query}` : "Файлы проекта";
+  header.textContent = mention.query ? `@${mention.query}` : "Контекст";
   pop.append(header);
 
+  const extras = mentionExtras(mention.query);
   const list = element("div", "mention-list");
-  if (mention.files.length === 0) {
+  extras.forEach((extra, idx) => {
+    const btn = element("button", "menu-item");
+    btn.type = "button";
+    if (idx === mention.selectedIndex) btn.classList.add("active");
+    const iconName: IconName = extra.kind === "problem" ? "warning" : extra.kind === "git" ? "diff" : "terminal";
+    btn.append(icon(iconName, "mention-icon"));
+    const lbl = element("span", "menu-item-label");
+    lbl.textContent = extra.label;
+    btn.append(lbl);
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      acceptMentionExtra(refs, extra.kind);
+    });
+    list.append(btn);
+  });
+  if (mention.files.length === 0 && extras.length === 0) {
     const note = element("div", "menu-note");
     note.textContent = "Файлы не найдены";
     list.append(note);
@@ -343,7 +440,7 @@ function renderMentionPopover(refs: ComposerRefs): void {
     mention.files.forEach((file, idx) => {
       const btn = element("button", "menu-item");
       btn.type = "button";
-      if (idx === mention.selectedIndex) btn.classList.add("active");
+      if (idx + extras.length === mention.selectedIndex) btn.classList.add("active");
       btn.append(icon("file", "mention-icon"));
       const lbl = element("span", "menu-item-label");
       lbl.textContent = file.label;
@@ -374,6 +471,23 @@ function renderMentionPopover(refs: ComposerRefs): void {
 function acceptMention(refs: ComposerRefs, file: FileSearchResult): void {
   const mention = refs.mention;
   if (!mention) return;
+  const range = mentionRange(mention.query);
+  clearMentionText(refs);
+  if (refs.chatId === "") return;
+  if (range) refs.actions?.addFileRange(refs.chatId, file.path, range.line, range.endLine);
+  else refs.actions?.dropFiles(refs.chatId, [file.path]);
+  refs.textarea.focus();
+}
+
+function acceptMentionExtra(refs: ComposerRefs, kind: "problem" | "git" | "terminal"): void {
+  clearMentionText(refs);
+  refs.actions?.addContextRequest(kind);
+  refs.textarea.focus();
+}
+
+function clearMentionText(refs: ComposerRefs): void {
+  const mention = refs.mention;
+  if (!mention) return;
   const val = refs.textarea.value;
   const before = val.slice(0, mention.start);
   const after = val.slice(mention.end);
@@ -385,10 +499,6 @@ function acceptMention(refs: ComposerRefs, file: FileSearchResult): void {
   autoGrow(refs.textarea);
   syncSend(refs);
   scheduleDraft(refs);
-  if (refs.chatId !== "") {
-    refs.actions?.dropFiles(refs.chatId, [file.path]);
-  }
-  refs.textarea.focus();
 }
 
 function closeMention(refs: ComposerRefs): void {
@@ -396,6 +506,120 @@ function closeMention(refs: ComposerRefs): void {
     refs.mention.popover.remove();
   }
   refs.mention = null;
+}
+
+function detectSlash(value: string, cursor: number): string | null {
+  if (!value.startsWith("/")) return null;
+  const space = value.search(/\s/);
+  const nameEnd = space === -1 ? value.length : space;
+  if (cursor > nameEnd) return null;
+  return value.slice(1, nameEnd);
+}
+
+function slashMatches(refs: ComposerRefs): CommandView[] {
+  const query = (refs.slash?.query ?? "").toLowerCase();
+  const commands = refs.state?.commands ?? [];
+  return commands.filter((command) => command.name.toLowerCase().startsWith(query));
+}
+
+function checkSlashTrigger(refs: ComposerRefs): void {
+  if (refs.mention) {
+    closeSlash(refs);
+    return;
+  }
+  const cursor = refs.textarea.selectionStart ?? refs.textarea.value.length;
+  const query = detectSlash(refs.textarea.value, cursor);
+  const commands = refs.state?.commands ?? [];
+  if (query === null || commands.length === 0) {
+    closeSlash(refs);
+    return;
+  }
+  if (!refs.slash) refs.slash = { query, selectedIndex: 0, popover: null };
+  else {
+    refs.slash.query = query;
+    refs.slash.selectedIndex = 0;
+  }
+  renderSlashPopover(refs);
+}
+
+function renderSlashPopover(refs: ComposerRefs): void {
+  const slash = refs.slash;
+  if (!slash) return;
+  if (!slash.popover) {
+    const pop = element("div", "floating-menu mention-picker");
+    document.body.append(pop);
+    slash.popover = pop;
+  }
+  const matches = slashMatches(refs);
+  const pop = slash.popover;
+  pop.replaceChildren();
+  const list = element("div", "mention-list");
+  if (matches.length === 0) {
+    const note = element("div", "menu-note");
+    note.textContent = "Нет такой команды";
+    list.append(note);
+  }
+  matches.forEach((command, idx) => {
+    const btn = element("button", "menu-item");
+    btn.type = "button";
+    if (idx === slash.selectedIndex) btn.classList.add("active");
+    const label = element("span", "menu-item-label");
+    label.textContent = "/" + command.name;
+    btn.append(label);
+    if (command.description) {
+      const sub = element("span", "menu-item-sub");
+      sub.textContent = command.description;
+      btn.append(sub);
+    }
+    btn.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      acceptSlash(refs, command);
+    });
+    list.append(btn);
+  });
+  pop.append(list);
+  const rect = refs.box.getBoundingClientRect();
+  pop.style.width = `${Math.round(Math.min(360, Math.max(220, rect.width)))}px`;
+  pop.style.left = `${Math.round(Math.max(8, rect.left))}px`;
+  const popRect = pop.getBoundingClientRect();
+  pop.style.top = `${Math.round(Math.max(8, rect.top - popRect.height - 6))}px`;
+}
+
+function acceptSlash(refs: ComposerRefs, command: CommandView): void {
+  closeSlash(refs);
+  if (!command.hint) {
+    refs.slashHint = "";
+    refs.slashName = "";
+    refs.textarea.value = "/" + command.name;
+    doSend(refs);
+    return;
+  }
+  refs.textarea.value = "/" + command.name + " ";
+  refs.slashName = command.name;
+  refs.slashHint = command.hint;
+  refs.textarea.placeholder = command.hint;
+  const end = refs.textarea.value.length;
+  refs.textarea.setSelectionRange(end, end);
+  autoGrow(refs.textarea);
+  syncSend(refs);
+  scheduleDraft(refs);
+  refs.textarea.focus();
+}
+
+function closeSlash(refs: ComposerRefs): void {
+  if (refs.slash?.popover) refs.slash.popover.remove();
+  refs.slash = null;
+}
+
+function checkSlashHint(refs: ComposerRefs): void {
+  if (refs.slashName === "") return;
+  if (!refs.textarea.value.startsWith("/" + refs.slashName)) {
+    refs.slashHint = "";
+    refs.slashName = "";
+    if (refs.status !== "running" && refs.status !== "starting") {
+      refs.textarea.placeholder = "Опишите задачу… (@ для файлов)";
+    }
+  }
 }
 
 // ------------------------------------------------------------- file drops
@@ -560,6 +784,10 @@ function contextIcon(kind: ContextItem["kind"]): IconName {
       return "code";
     case "problem":
       return "warning";
+    case "git":
+      return "diff";
+    case "terminal":
+      return "terminal";
     default:
       return "file";
   }
@@ -582,6 +810,8 @@ function renderControls(refs: ComposerRefs): void {
     state.models,
     state.currentModelId,
     state.currentAgentId,
+    state.modes,
+    state.currentModeId,
   ]);
   if (signature === refs.controlsSignature) return;
   refs.controlsSignature = signature;
@@ -607,6 +837,32 @@ function renderControls(refs: ComposerRefs): void {
     connecting.append(txt);
     refs.left.append(connecting);
     return;
+  }
+
+  const hasModeConfig = state.configOptions.some(isModeConfigOption);
+  if (!hasModeConfig && state.modes.length > 0) {
+    const current = state.modes.find((mode) => mode.id === state.currentModeId) ?? state.modes[0];
+    const pill = element("button", "mode-pill");
+    pill.type = "button";
+    pill.title = current.description ?? current.name;
+    const mIcon = modeIcon(current.id);
+    if (mIcon !== null) pill.append(icon(mIcon, "mode-pill-icon"));
+    const label = element("span", "mode-pill-label");
+    label.textContent = current.name;
+    pill.append(label, icon("chevronDown", "pill-chevron"));
+    pill.addEventListener("click", () => {
+      openMenu(
+        state.modes.map((mode) => ({
+          label: mode.name,
+          sub: mode.description,
+          icon: modeIcon(mode.id) ?? undefined,
+          active: mode.id === state.currentModeId,
+          onSelect: () => refs.actions?.setMode(refs.chatId, mode.id),
+        })),
+        pill,
+      );
+    });
+    refs.left.append(pill);
   }
 
   // Mode pills (e.g. ∞ Agent ∨).
@@ -1214,6 +1470,9 @@ function doSend(refs: ComposerRefs): void {
   if (refs.chatId === "" || text === "") return;
 
   closeMention(refs);
+  closeSlash(refs);
+  refs.slashHint = "";
+  refs.slashName = "";
   if (refs.draftTimer !== null) {
     window.clearTimeout(refs.draftTimer);
     refs.draftTimer = null;
@@ -1240,6 +1499,46 @@ function syncSend(refs: ComposerRefs): void {
   refs.stop.hidden = !running;
 }
 
+function renderReview(refs: ComposerRefs): void {
+  const diffs = turnDiffs(refs.state?.items ?? []);
+  refs.reviewHost.replaceChildren();
+  refs.reviewHost.hidden = diffs.length === 0;
+  if (diffs.length === 0) return;
+  let added = 0;
+  let removed = 0;
+  for (const diff of diffs) {
+    added += diff.added;
+    removed += diff.removed;
+  }
+  const head = element("button", "chat-review-head");
+  head.type = "button";
+  const summary = element("span", "chat-review-sum");
+  summary.textContent = `${diffs.length} ${diffs.length === 1 ? "файл" : "файлов"}`;
+  head.append(summary);
+  if (added > 0) head.append(spanEl("diff-stat-add", `+${added}`));
+  if (removed > 0) head.append(spanEl("diff-stat-del", `−${removed}`));
+  const body = element("div", "chat-review-body");
+  body.hidden = true;
+  for (const diff of diffs) {
+    const row = element("button", "chat-review-file");
+    row.type = "button";
+    row.textContent = diff.path.replace(/\\/g, "/").split("/").pop() ?? diff.path;
+    row.title = diff.path;
+    row.addEventListener("click", () => refs.actions?.openDiff(diff.path, diff.oldText, diff.newText));
+    body.append(row);
+  }
+  head.addEventListener("click", () => {
+    body.hidden = !body.hidden;
+  });
+  refs.reviewHost.append(head, body);
+}
+
+function spanEl(className: string, text: string): HTMLElement {
+  const node = element("span", className);
+  node.textContent = text;
+  return node;
+}
+
 function renderQueue(refs: ComposerRefs): void {
   const queue = refs.state?.queue ?? [];
   refs.queueHost.replaceChildren();
@@ -1252,6 +1551,25 @@ function renderQueue(refs: ComposerRefs): void {
     text.textContent = item.text;
     text.title = item.text;
     row.append(text);
+    const queuedContext = item.context ?? [];
+    if (queuedContext.length > 0) {
+      const chips = element("span", "chat-queue-chips");
+      chips.textContent = queuedContext.map((c) => c.label).join(", ");
+      row.append(chips);
+    }
+    const edit = element("button", "chat-queue-action");
+    edit.type = "button";
+    edit.textContent = "Править";
+    edit.addEventListener("click", () => refs.actions?.editQueue(refs.chatId, item.id));
+    const now = element("button", "chat-queue-action");
+    now.type = "button";
+    now.textContent = "Сейчас";
+    now.addEventListener("click", () => refs.actions?.promoteQueue(refs.chatId, item.id));
+    const remove = element("button", "chat-queue-action");
+    remove.type = "button";
+    remove.textContent = "Удалить";
+    remove.addEventListener("click", () => refs.actions?.removeQueue(refs.chatId, item.id));
+    row.append(edit, now, remove);
     refs.queueHost.append(row);
   }
   const clear = element("button", "chat-queue-clear");

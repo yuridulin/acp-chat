@@ -78,7 +78,7 @@ function getSettings(): ManagerSettings {
     },
     idleTimeoutMinutes: config.get<number>("idleTimeoutMinutes", 20),
     maxActiveProcesses: config.get<number>("maxActiveProcesses", 3),
-    permissionMode: config.get<"auto" | "readOnly">("permissionMode", "auto"),
+    permissionMode: config.get<"auto" | "readOnly" | "ask">("permissionMode", "auto"),
     logProtocol: config.get<boolean>("logProtocol", false),
   };
 }
