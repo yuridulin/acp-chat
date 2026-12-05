@@ -18,6 +18,7 @@ interface RawAgentProfile {
   agentCwd?: unknown;
   env?: unknown;
   pathMap?: unknown;
+  hostBash?: unknown;
 }
 
 function parseAgents(raw: unknown): AgentProfile[] {
@@ -52,7 +53,8 @@ function parseAgents(raw: unknown): AgentProfile[] {
         }
       }
     }
-    out.push({ id, name, command, args, cwd, agentCwd, env, pathMap });
+    const hostBash = entry.hostBash === true;
+    out.push({ id, name, command, args, cwd, agentCwd, env, pathMap, hostBash });
   }
   return out;
 }
@@ -68,6 +70,12 @@ function getSettings(): ManagerSettings {
     agentCwd: config.get<string>("agentCwd", ""),
     env: config.get<Record<string, string>>("env", {}),
     pathMap: config.get<PathMapEntry[]>("pathMap", []),
+    hostBash: {
+      enabled: config.get<boolean>("hostBash.enabled", false),
+      bashPath: config.get<string>("hostBash.bashPath", ""),
+      hostAddress: config.get<string>("hostBash.hostAddress", "host.docker.internal"),
+      defaultTimeoutMs: config.get<number>("hostBash.defaultTimeoutMs", 120000),
+    },
     idleTimeoutMinutes: config.get<number>("idleTimeoutMinutes", 20),
     maxActiveProcesses: config.get<number>("maxActiveProcesses", 3),
     permissionMode: config.get<"auto" | "readOnly">("permissionMode", "auto"),

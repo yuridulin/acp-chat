@@ -794,8 +794,12 @@ function createPlanEntry(entry: PlanEntry): HTMLElement {
 
 // ------------------------------------------------------------------- tools
 
+function isHostBashTool(item: ToolItem): boolean {
+  return /\bhost_bash\b/i.test(item.title);
+}
+
 function createTool(item: ToolItem, actions: UiActions, open: Set<string>): HTMLElement {
-  if (item.toolKind === "execute") return createShellTool(item, open);
+  if (item.toolKind === "execute" || isHostBashTool(item)) return createShellTool(item, open);
   if (isEditKind(item.toolKind)) return createEditTool(item, actions, open);
   if (item.toolKind === "read") return createReadTool(item, actions);
   if (item.toolKind === "search") return createSearchTool(item, actions, open);
@@ -1012,7 +1016,14 @@ function createShellTool(item: ToolItem, open: Set<string>): HTMLElement {
   const running = status === "running";
   const isOpen = open.has(item.id);
   const args = parseJsonObject(item.rawInput);
-  const cmd = argString(args, "command", "cmd", "script");
+  const nested =
+    args && typeof args.args === "object" && args.args !== null && !Array.isArray(args.args)
+      ? (args.args as Record<string, unknown>)
+      : null;
+  const cmd =
+    argString(args, "command", "cmd", "script") ||
+    argString(nested, "command", "cmd", "script");
+  const isHost = isHostBashTool(item);
   const outText = toolOutput(item);
 
   const card = element("div", "chat-card chat-shell-card");
@@ -1026,7 +1037,7 @@ function createShellTool(item: ToolItem, open: Set<string>): HTMLElement {
 
   if (cmd !== "") {
     const line = span("chat-shell-cmd");
-    line.append(span("chat-shell-prompt", "$"), span("chat-shell-text", firstLine(cmd)));
+    line.append(span("chat-shell-prompt", isHost ? "host $" : "$"), span("chat-shell-text", firstLine(cmd)));
     if (cmd.includes("\n")) line.append(span("chat-shell-more", "…"));
     line.title = cmd;
     head.append(line);

@@ -20,6 +20,7 @@ import type { PendingQuestion } from "../acp/session";
 import { ChildProcessTransport } from "../acp/transport";
 import type { Transport } from "../acp/transport";
 import type {
+  AcpMcpServer,
   AuthMethod,
   ConfigOption,
   ContentBlock,
@@ -31,6 +32,7 @@ import type {
   ToolKind,
   ToolStatus,
 } from "../acp/types";
+import { HostBashMcpServer, type RegisteredRoute } from "../host/hostBashMcp";
 import { logger } from "../log";
 import type {
   AgentProfileView,
@@ -59,6 +61,14 @@ export interface AgentProfile {
   agentCwd: string;
   env: Record<string, string>;
   pathMap: PathMapEntry[];
+  hostBash?: boolean;
+}
+
+export interface HostBashSettings {
+  enabled: boolean;
+  bashPath: string;
+  hostAddress: string;
+  defaultTimeoutMs: number;
 }
 
 export interface ManagerSettings {
@@ -70,6 +80,7 @@ export interface ManagerSettings {
   agentCwd: string;
   env: Record<string, string>;
   pathMap: PathMapEntry[];
+  hostBash?: HostBashSettings;
   idleTimeoutMinutes: number;
   maxActiveProcesses: number;
   permissionMode: PermissionMode;
@@ -123,6 +134,10 @@ interface ChatRuntime {
   compactionItems?: Map<string, string>;
   /** Compaction item waiting for the next usage_update to learn the context size after it. */
   compactionAwaitingSize?: string;
+  /** Registered host-bash HTTP MCP route for this chat process. */
+  hostBashRoute?: RegisteredRoute;
+  /** Captured outputs from host_bash calls (Cursor CLI only sends {success:true} in ACP updates). */
+  hostBashOutputs?: { command: string; output: string }[];
 }
 
 interface ChatEntry {
@@ -188,6 +203,7 @@ function normalizePlanStatus(status: unknown): PlanEntry["status"] {
 
 export class ChatManager {
   private readonly entries = new Map<string, ChatEntry>();
+  private readonly hostBashMcp = new HostBashMcpServer();
   private activeId: string | null = null;
 
   constructor(private readonly opts: ManagerOptions) {}
@@ -770,6 +786,11 @@ export class ChatManager {
         logger.error("Failed to stop agent process on dispose", err);
       }
     }
+    try {
+      await this.hostBashMcp.close();
+    } catch (err) {
+      logger.error("Failed to stop host-bash MCP server on dispose", err);
+    }
   }
 
   // ---- runtime ----
@@ -800,6 +821,7 @@ export class ChatManager {
         agentCwd: settings.agentCwd,
         env: settings.env,
         pathMap: settings.pathMap,
+        hostBash: settings.hostBash?.enabled ?? false,
       },
     ];
   }
@@ -826,6 +848,27 @@ export class ChatManager {
 
   private agentViews(): AgentProfileView[] {
     return this.allAgents().map((a) => ({ id: a.id, name: a.name, command: a.command }));
+  }
+
+  private consumeHostBashOutput(runtime: ChatRuntime, rawInput: string | undefined): string | undefined {
+    const list = runtime.hostBashOutputs;
+    if (!list || list.length === 0) return undefined;
+    let cmd = "";
+    if (rawInput) {
+      try {
+        const parsed = JSON.parse(rawInput) as Record<string, unknown>;
+        if (typeof parsed.command === "string") cmd = parsed.command;
+        else if (parsed.args && typeof parsed.args === "object" && !Array.isArray(parsed.args)) {
+          const nested = parsed.args as Record<string, unknown>;
+          if (typeof nested.command === "string") cmd = nested.command;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const idx = cmd ? list.findIndex((item) => item.command === cmd) : 0;
+    const match = idx >= 0 ? list.splice(idx, 1)[0] : list.shift();
+    return match?.output;
   }
 
   private clearOnlyNoticeItems(entry: ChatEntry): void {
@@ -933,9 +976,48 @@ export class ChatManager {
         }
       },
     });
+    const mcpServers: AcpMcpServer[] = [];
+    if (agent.hostBash) {
+      try {
+        const port = await this.hostBashMcp.ensureStarted();
+        const route = this.hostBashMcp.registerRoute({
+          workspaceRoot: cwd,
+          pathMap: this.pathMap(chat),
+          permissionMode: () => this.opts.settings().permissionMode,
+          bashPath: () => this.opts.settings().hostBash?.bashPath ?? "",
+          defaultTimeoutMs: () => this.opts.settings().hostBash?.defaultTimeoutMs ?? 120_000,
+          onLog: (line) => logger.info(line),
+          onResult: (command, result) => {
+            const parts: string[] = [];
+            if (result.stdout) parts.push(result.stdout.trimEnd());
+            if (result.stderr) parts.push(result.stderr.trimEnd());
+            if (result.timedOut) parts.push(`[timed out after ${result.durationMs}ms]`);
+            else if (result.exitCode !== 0 && result.exitCode !== null) parts.push(`[exit ${result.exitCode}]`);
+            const list = runtime.hostBashOutputs ?? [];
+            list.push({ command, output: truncate(parts.join("\n")) });
+            if (list.length > 20) list.shift();
+            runtime.hostBashOutputs = list;
+          },
+        });
+        runtime.hostBashRoute = route;
+        const hostAddr = settings.hostBash?.hostAddress?.trim() || "host.docker.internal";
+        mcpServers.push({
+          type: "http",
+          name: "host-shell",
+          url: `http://${hostAddr}:${port}${route.path}`,
+          headers: [{ name: "Authorization", value: `Bearer ${route.token}` }],
+        });
+        logger.info(`[host_bash] registered MCP route http://${hostAddr}:${port}${route.path}`);
+      } catch (err) {
+        logger.error("Failed to start host-bash MCP server", err);
+        this.addNotice(chat, "Не удалось запустить MCP-сервер host_bash: " + errorMessage(err), "error");
+      }
+    }
+
     const session = new AcpSession(client, {
       agentCwd,
       permissionMode: settings.permissionMode,
+      mcpServers,
       handlers: {
         onUpdate: (update) => this.applyUpdate(entry, update),
         onQuestion: (question) => this.handleQuestion(entry, question),
@@ -1029,6 +1111,8 @@ export class ChatManager {
     runtime.client = undefined;
     runtime.transport = undefined;
     runtime.session = undefined;
+    runtime.hostBashRoute?.unregister();
+    runtime.hostBashRoute = undefined;
     this.resolvePendingQuestions(entry, { action: "cancel" });
     client?.dispose();
     if (transport) {
@@ -1051,6 +1135,8 @@ export class ChatManager {
     runtime.client = undefined;
     runtime.transport = undefined;
     runtime.session = undefined;
+    runtime.hostBashRoute?.unregister();
+    runtime.hostBashRoute = undefined;
     this.resolvePendingQuestions(entry, { action: "cancel" });
     if (wasStarting) {
       // spawnRuntime's catch will surface a single clear diagnostic notice.
@@ -1284,6 +1370,11 @@ export class ChatManager {
           item.title = call.title;
           patch.title = call.title;
         }
+        if (call.rawInput !== undefined) {
+          const serialized = stringifyJson(call.rawInput);
+          item.rawInput = serialized;
+          patch.rawInput = serialized;
+        }
         if (call.content && call.content.length > 0) {
           item.content.push(...this.mapContent(call.content, chat));
           patch.content = item.content;
@@ -1304,6 +1395,10 @@ export class ChatManager {
         if (call.rawOutput !== undefined) {
           let output = truncate(stringifyValue(call.rawOutput));
           if (item.toolKind !== "execute") output = mapAgentPathsInText(output, map);
+          if (/\bhost_bash\b/i.test(item.title) && /^\s*\{\s*"success"\s*:\s*(true|false)\s*\}\s*$/.test(output)) {
+            const captured = this.consumeHostBashOutput(runtime, item.rawInput);
+            if (captured !== undefined) output = captured;
+          }
           item.rawOutput = output;
           patch.rawOutput = output;
         }

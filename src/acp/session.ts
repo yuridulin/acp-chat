@@ -3,6 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import type {
+  AcpMcpServer,
   AgentCapabilities,
   AuthMethod,
   ConfigOption,
@@ -46,6 +47,7 @@ export interface SessionOptions {
   permissionMode: PermissionMode;
   handlers: SessionHandlers;
   clientInfo?: { name: string; version: string };
+  mcpServers?: AcpMcpServer[];
 }
 
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -79,7 +81,7 @@ export class AcpSession {
           session: { compaction: {} },
           _meta: { parameterizedModelPicker: true },
         },
-        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.3.0" },
+        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.4.0" },
         _meta: { "terminal-auth": true, parameterizedModelPicker: true },
       },
       REQUEST_TIMEOUT_MS
@@ -95,7 +97,7 @@ export class AcpSession {
   async newSession(): Promise<SessionInfoResponse> {
     const response = await this.client.request<SessionInfoResponse>(
       "session/new",
-      { cwd: this.opts.agentCwd, mcpServers: [] },
+      { cwd: this.opts.agentCwd, mcpServers: this.opts.mcpServers ?? [] },
       REQUEST_TIMEOUT_MS
     );
     if (response.sessionId !== undefined) {
@@ -111,7 +113,7 @@ export class AcpSession {
     }
     const response = await this.client.request<SessionInfoResponse>(
       "session/load",
-      { sessionId, cwd: this.opts.agentCwd, mcpServers: [] },
+      { sessionId, cwd: this.opts.agentCwd, mcpServers: this.opts.mcpServers ?? [] },
       REQUEST_TIMEOUT_MS
     );
     this.sessionId = response.sessionId ?? sessionId;

@@ -2,7 +2,7 @@
   "name": "acp-chat",
   "displayName": "ACP Chat",
   "description": "Chat with any ACP agent (OpenCode, Cursor CLI, and others) in the VS Code sidebar. Local, Docker and remote agents over stdio.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "udulin",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -291,6 +291,11 @@
                   ]
                 },
                 "description": "Path mapping between agent paths (from) and local paths (to)."
+              },
+              "hostBash": {
+                "type": "boolean",
+                "default": false,
+                "description": "Expose host Git Bash as an HTTP MCP tool (host_bash) to this containerized agent via session/new mcpServers."
               }
             }
           }
@@ -373,6 +378,26 @@
           "type": "boolean",
           "default": false,
           "description": "Log JSON-RPC traffic to the ACP Chat output channel."
+        },
+        "acpChat.hostBash.enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fallback setting when acpChat.agents is empty: expose host Git Bash as an HTTP MCP tool (host_bash) to the agent."
+        },
+        "acpChat.hostBash.bashPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to Git Bash (bash.exe) on the host. Empty = auto-detect from PATH / standard Git for Windows locations."
+        },
+        "acpChat.hostBash.hostAddress": {
+          "type": "string",
+          "default": "host.docker.internal",
+          "description": "Hostname that the containerized agent uses to reach the host MCP server."
+        },
+        "acpChat.hostBash.defaultTimeoutMs": {
+          "type": "number",
+          "default": 120000,
+          "description": "Default command timeout for host_bash calls in milliseconds (clamped to 1000..600000)."
         }
       }
     }

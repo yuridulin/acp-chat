@@ -169,4 +169,10 @@ export interface CursorUpdateTodosParams {
   [k: string]: unknown;
 }
 
+export interface McpHeader { name: string; value: string }
+export type AcpMcpServer =
+  | { type: "http"; name: string; url: string; headers?: McpHeader[] }
+  | { type: "sse"; name: string; url: string; headers?: McpHeader[] }
+  | { name: string; command: string; args?: string[]; env?: { name: string; value: string }[]; cwd?: string };
+
 export const PROTOCOL_VERSION = 1;

@@ -103,6 +103,27 @@ Wrapper запускает `docker run --rm -i`, монтирует workspace в
 
 На Windows обёртка — `.cmd` или `.bat`. Только для таких команд транспорт использует `shell: true`; это единственное исключение, остальные команды запускаются с `shell: false`.
 
+#### Доступ из контейнера к хостовому Git Bash (`hostBash`)
+
+Чтобы контейнерный агент мог запускать инструменты, установленные на хосте Windows (`cargo`, `node`, `dotnet`, `git` и т.д.), не запуская сам CLI нативно, можно включить в профиле агента `"hostBash": true`:
+
+```json
+{
+  "id": "cursor",
+  "name": "Cursor CLI",
+  "command": "C:\\tools\\cursor-agent.cmd",
+  "args": ["acp"],
+  "cwd": "${workspaceFolder}",
+  "agentCwd": "/workspace",
+  "pathMap": [{ "from": "/workspace", "to": "${workspaceFolder}" }],
+  "hostBash": true
+}
+```
+
+При старте чата расширение поднимает локальный HTTP MCP-сервер на `127.0.0.1:<случайный порт>` с одноразовым Bearer-токеном и передаёт его агенту в `session/new` (`mcpServers`, инструмент `host_bash`). Команды выполняются на хосте прямым запуском `bash.exe -c` от процесса VS Code — без `.ps1`-обёрток, `powershell.exe` и `reg.exe`. Пути из `pathMap` (`/workspace/...`) переводятся в локальный путь workspace.
+
+Контейнер должен видеть `host.docker.internal` (обычная сеть Docker `bridge`; если нужен VPN-прокси, передавайте его через `HTTPS_PROXY=http://host.docker.internal:8888` и `NO_PROXY=localhost,127.0.0.1,host.docker.internal`, а не `--network container:proxy-vpn`, чей файрвол блокирует доступ к хосту). При необходимости путь к `bash.exe`, адрес хоста и таймаут переопределяются через `acpChat.hostBash.*`.
+
 ### Cursor CLI нативно на Windows (без PowerShell)
 
 Контейнер не видит инструменты хоста. Нативный Cursor CLI их видит, но по умолчанию запускает каждую команду через временный `ps-script-*.ps1` с `-ExecutionPolicy Bypass`, а штатный лаунчер и автообновление тоже идут через PowerShell. Корпоративные антивирусы на это реагируют.
