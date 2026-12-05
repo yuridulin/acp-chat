@@ -9,6 +9,7 @@ const SESSION_ID = "fake-session-1";
 let nextRequestId = 1000;
 const pending = new Map();
 let cancelPrompt = null;
+let compactionCapable = false;
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
@@ -89,6 +90,26 @@ async function handlePrompt(msg) {
   if (text === "stress") {
     await stressRun(sessionId);
     respond(id, { stopReason: "end_turn" });
+    return;
+  }
+
+  // Mirrors OpenCode: context usage, compaction (when the client declares support), turn usage.
+  if (text === "usage") {
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Long answer. " } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 182000, size: 200000, cost: { amount: 0.42, currency: "USD" } });
+    if (compactionCapable) {
+      update(sessionId, { sessionUpdate: "compaction_update", compactionId: "c1", status: "in_progress" });
+      await sleep(30);
+      update(sessionId, { sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: { type: "text", text: "Summary: " } });
+      update(sessionId, { sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: { type: "text", text: "fixed the parser." } });
+      update(sessionId, { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+      update(sessionId, { sessionUpdate: "usage_update", used: 24000, size: 200000, cost: { amount: 0.45, currency: "USD" } });
+    }
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Continued after compaction." } });
+    respond(id, {
+      stopReason: "end_turn",
+      usage: { inputTokens: 1200, outputTokens: 300, totalTokens: 181500, cachedReadTokens: 180000 },
+    });
     return;
   }
 
@@ -206,6 +227,7 @@ async function handleRequest(msg) {
 
   switch (method) {
     case "initialize":
+      compactionCapable = !!msg.params?.clientCapabilities?.session?.compaction;
       respond(msg.id, {
         protocolVersion: 1,
         agentCapabilities: {

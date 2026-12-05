@@ -103,6 +103,24 @@ Wrapper запускает `docker run --rm -i`, монтирует workspace в
 
 На Windows обёртка — `.cmd` или `.bat`. Только для таких команд транспорт использует `shell: true`; это единственное исключение, остальные команды запускаются с `shell: false`.
 
+### Cursor CLI нативно на Windows (без PowerShell)
+
+Контейнер не видит инструменты хоста. Нативный Cursor CLI их видит, но по умолчанию запускает каждую команду через временный `ps-script-*.ps1` с `-ExecutionPolicy Bypass`, а штатный лаунчер и автообновление тоже идут через PowerShell. Корпоративные антивирусы на это реагируют.
+
+Если в окружении CLI задан `MSYSTEM`, команды выполняет Git Bash (`bash.exe -c`), без `.ps1`. Обёртка запускает `node.exe index.js` из каталога установленной версии напрямую:
+
+```bat
+set "MSYSTEM=MINGW64"
+set "EXEPATH=C:\Program Files\Git"   :: корень Git for Windows, если он не в стандартном месте
+"%LOCALAPPDATA%\cursor-agent\versions\<версия>\node.exe" "%LOCALAPPDATA%\cursor-agent\versions\<версия>\index.js" --disable-auto-update %*
+```
+
+```json
+{ "id": "cursor-native", "name": "Cursor CLI (native)", "command": "C:\\tools\\cursor-agent-native.cmd", "args": ["acp"], "cwd": "${workspaceFolder}" }
+```
+
+`--disable-auto-update` отключает автообновление (`powershell … | iex`); CLI обновляется вручную. Прокси — через `HTTPS_PROXY` (только HTTP).
+
 ### VS Code Remote-SSH / Dev Container
 
 Расширение установлено и запущено на удалённой машине или в контейнере. ACP-команда локальна для этой среды (например, `opencode`), маппинг путей не нужен. `cwd` — абсолютный путь на remote.
@@ -139,6 +157,7 @@ Wrapper запускает `docker run --rm -i`, монтирует workspace в
 - Вопросы и планы — интерактивные карточки: формы elicitation, вопросы Cursor, Accept/Reject для плана.
 - План — чек-лист со статусами шагов.
 - Файловые ссылки открывают файл на нужной строке; кнопка diff открывает `vscode.diff`.
+- Сжатие контекста — разделитель «Контекст сжат · 182k → 24k» в ленте; если агент прислал сводку, она раскрывается по клику.
 - Если лента была внизу, новый текст удерживает скролл; иначе не прыгает.
 - Пустой чат показывает подсказку по настройке ACP-команды.
 
@@ -151,6 +170,7 @@ Wrapper запускает `docker run --rm -i`, монтирует workspace в
 - Выбор модели и config options — только из данных агента.
 - Черновик сохраняется на вкладку и не теряется при смене модели, настроек или перезагрузке окна.
 - Сообщение, отправленное во время running или подключения агента, встаёт в очередь и уходит следом.
+- Кольцо заполненности контекста рядом с кнопкой отправки; по клику — сколько токенов в контексте и из чего он состоит, сколько потрачено за чат (вход, выход, кэш), стоимость и число сжатий. Данные — из `usage_update` и `usage` в ответе на `session/prompt` (OpenCode). Cursor CLI их не присылает, поэтому для него объём и структура контекста читаются из его локальной сессии `~/.cursor/acp-sessions/<sessionId>/store.db` (только нативный CLI; расход токенов Cursor не сообщает).
 
 ### Табы
 
@@ -235,6 +255,8 @@ Cursor-специфичные методы — опциональный слой
 - `agent_thought_chunk` — thinking, сворачиваемый блок;
 - `tool_call` / `tool_call_update` — карточка инструмента, статус, вывод, locations;
 - `plan` — план/шаги;
+- `usage_update` — заполненность контекста и стоимость; `usage` в ответе `session/prompt` суммируется в расход за чат;
+- `compaction_update` / `compaction_summary_chunk` — сжатие контекста (клиент объявляет `clientCapabilities.session.compaction`);
 - `available_commands_update` и `current_mode_update` — логировать, не ломать сессию (UI для них в v1 не строится);
 - неизвестные notifications — игнорировать.
 

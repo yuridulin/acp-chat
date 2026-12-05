@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 
-import type { ChatItem, ContextItem } from "../webview/protocol";
+import type { ChatItem, ContextItem, UsageView } from "../webview/protocol";
 
 export interface StoredChat {
   id: string;
@@ -19,6 +19,7 @@ export interface StoredChat {
   context: ContextItem[];
   model?: string | null;
   config: Record<string, string>;
+  usage?: UsageView;
 }
 
 const MAX_FIELD = 30000;
@@ -68,6 +69,7 @@ function normalize(data: Record<string, unknown>): StoredChat {
     context: Array.isArray(data.context) ? (data.context as ContextItem[]) : [],
     model: typeof data.model === "string" ? data.model : null,
     config: isRecord(data.config) ? (data.config as Record<string, string>) : {},
+    usage: isRecord(data.usage) ? (data.usage as unknown as UsageView) : undefined,
   };
 }
 

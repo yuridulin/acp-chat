@@ -63,7 +63,37 @@ export type ChatItem =
     }
   | { kind: "plan"; id: string; entries: PlanEntry[] }
   | { kind: "question"; id: string; question: Question }
-  | { kind: "notice"; id: string; text: string; level: "info" | "error" };
+  | { kind: "notice"; id: string; text: string; level: "info" | "error" }
+  | {
+      kind: "compaction"; id: string; status: "running" | "done" | "failed";
+      /** Context tokens before and after, when known. */
+      before?: number; after?: number;
+      summary?: string; error?: string;
+    };
+
+export interface TokenTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  thought: number;
+  total: number;
+}
+
+export interface UsageView {
+  /** Tokens in the context window after the latest step. */
+  used?: number;
+  size?: number;
+  /** Where the context goes (Cursor CLI store only). */
+  categories?: { id: string; label: string; tokens: number }[];
+  /** Tokens spent across all turns of the chat; only agents that report usage fill this. */
+  spent?: TokenTotals;
+  cost?: { amount: number; currency: string };
+  compactions: number;
+  /** Live conversation length from the Cursor CLI store; a drop means it was summarized. */
+  messages?: number;
+  source: "agent" | "cursor-store";
+}
 
 export interface TabInfo { id: string; title: string; status: ChatStatus }
 
@@ -90,6 +120,7 @@ export interface WebviewState {
   currentModelId: string | null;
   permissionMode: string;
   queue: QueueItemView[];
+  usage?: UsageView | null;
   /** Local workspace folders with forward slashes; used to show project-relative paths. */
   workspaceRoots?: string[];
 }
@@ -107,6 +138,7 @@ export type HostMessage =
   | { type: "agents"; chatId: string; agents: AgentProfileView[]; currentAgentId: string | null }
   | { type: "draft"; chatId: string; draft: string }
   | { type: "queue"; chatId: string; queue: QueueItemView[] }
+  | { type: "usage"; chatId: string; usage: UsageView | null }
   | { type: "fileSearchResults"; requestId: number; files: FileSearchResult[] }
   | { type: "batch"; messages: HostMessage[] };
 

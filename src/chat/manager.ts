@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 import { AcpClient } from "../acp/client";
+import { readCursorContext } from "../acp/cursorStore";
 import {
   expandVars,
   isInsideWorkspace,
@@ -23,6 +24,7 @@ import type {
   ConfigOption,
   ContentBlock,
   PlanEntry,
+  PromptUsage,
   SessionModels,
   SessionUpdate,
   ToolCallContent,
@@ -40,6 +42,7 @@ import type {
   QuestionAnswer,
   TabInfo,
   ToolContent,
+  UsageView,
   WebviewState,
 } from "../webview/protocol";
 import { configToView, modelsToView } from "../webview/protocol";
@@ -113,6 +116,13 @@ interface ChatRuntime {
   spawnError?: Error;
   exitCode?: number | null;
   queue: { id: string; text: string; context: ContextItem[] }[];
+  /** The agent reports usage itself, so the Cursor CLI store is not consulted. */
+  agentUsage?: boolean;
+  usageTimer?: ReturnType<typeof setTimeout>;
+  /** ACP compactionId -> feed item id. */
+  compactionItems?: Map<string, string>;
+  /** Compaction item waiting for the next usage_update to learn the context size after it. */
+  compactionAwaitingSize?: string;
 }
 
 interface ChatEntry {
@@ -136,6 +146,7 @@ type ThoughtItem = Extract<ChatItem, { kind: "thought" }>;
 type ToolItem = Extract<ChatItem, { kind: "tool" }>;
 type PlanItem = Extract<ChatItem, { kind: "plan" }>;
 type QuestionItem = Extract<ChatItem, { kind: "question" }>;
+type CompactionItem = Extract<ChatItem, { kind: "compaction" }>;
 
 const TABS_KEY = "acpChat.tabs";
 const MAX_CHUNK = 30000;
@@ -219,6 +230,7 @@ export class ChatManager {
         currentModelId: null,
         permissionMode: this.opts.settings().permissionMode,
         queue: [],
+        usage: null,
         workspaceRoots: this.workspaceRoots(),
       };
     }
@@ -239,6 +251,7 @@ export class ChatManager {
       currentModelId: runtime.currentModelId ?? chat.model ?? null,
       permissionMode: this.opts.settings().permissionMode,
       queue: runtime.queue.map((q) => ({ id: q.id, text: q.text })),
+      usage: chat.usage ?? null,
       workspaceRoots: this.workspaceRoots(),
     };
   }
@@ -426,8 +439,10 @@ export class ChatManager {
 
     const blocks = this.buildPrompt(chat, text, usedContext);
     try {
-      await session.prompt(blocks);
+      const response = await session.prompt(blocks);
       if (this.entries.get(id) !== entry) return;
+      this.addSpent(entry, response?.usage);
+      this.refreshCursorUsage(entry);
       runtime.status = "idle";
       runtime.error = undefined;
       this.broadcastStatus(id);
@@ -509,6 +524,8 @@ export class ChatManager {
     entry.chat.agentId = target.id;
     if (changed) {
       entry.chat.sessionId = undefined;
+      entry.chat.usage = undefined;
+      entry.runtime.agentUsage = false;
       entry.chat.model = null;
       entry.chat.config = {};
       entry.runtime.configOptions = null;
@@ -970,6 +987,7 @@ export class ChatManager {
         } catch (err) {
           logger.info("session/load failed: " + errorMessage(err));
           this.addNotice(chat, "Could not restore previous session; starting a new one", "info");
+          chat.usage = undefined;
           const created = await session.newSession();
           chat.sessionId = created.sessionId ?? session.sessionId ?? chat.sessionId;
         }
@@ -999,6 +1017,7 @@ export class ChatManager {
     runtime.error = undefined;
     this.scheduleSave(entry);
     this.broadcastStatus(chat.id);
+    this.refreshCursorUsage(entry);
   }
 
   private async killRuntime(entry: ChatEntry): Promise<void> {
@@ -1104,6 +1123,10 @@ export class ChatManager {
       clearTimeout(runtime.cancelTimer);
       runtime.cancelTimer = undefined;
     }
+    if (runtime.usageTimer) {
+      clearTimeout(runtime.usageTimer);
+      runtime.usageTimer = undefined;
+    }
   }
 
   // ---- streaming updates ----
@@ -1111,9 +1134,66 @@ export class ChatManager {
   private applyUpdate(entry: ChatEntry, update: SessionUpdate): void {
     if (this.entries.get(entry.chat.id) !== entry) return;
     // session/load replays history we already persist; do not duplicate it.
-    if (entry.runtime.replaying) return;
+    if (entry.runtime.replaying && update.sessionUpdate !== "usage_update") return;
     const { chat, runtime } = entry;
     switch (update.sessionUpdate) {
+      case "usage_update": {
+        const u = update as unknown as { used?: unknown; size?: unknown; cost?: { amount?: unknown; currency?: unknown } | null };
+        runtime.agentUsage = true;
+        const usage = this.usageOf(chat, "agent");
+        if (typeof u.used === "number" && Number.isFinite(u.used)) usage.used = u.used;
+        if (typeof u.size === "number" && u.size > 0) usage.size = u.size;
+        if (u.cost && typeof u.cost.amount === "number") {
+          usage.cost = { amount: u.cost.amount, currency: typeof u.cost.currency === "string" ? u.cost.currency : "USD" };
+        }
+        if (runtime.compactionAwaitingSize && usage.used !== undefined) {
+          const item = chat.items.find(
+            (candidate): candidate is CompactionItem => candidate.kind === "compaction" && candidate.id === runtime.compactionAwaitingSize,
+          );
+          runtime.compactionAwaitingSize = undefined;
+          if (item) {
+            item.after = usage.used;
+            this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch: { after: item.after } });
+          }
+        }
+        this.broadcastUsage(entry);
+        return;
+      }
+      case "compaction_update": {
+        const u = update as unknown as { compactionId?: string; status?: string; summary?: ContentBlock[] | null; error?: string | null };
+        const status: CompactionItem["status"] =
+          u.status === "in_progress" ? "running" : u.status === "completed" ? "done" : "failed";
+        const item = this.compactionItem(entry, u.compactionId ?? "");
+        const patch: Record<string, unknown> = { status };
+        item.status = status;
+        const summary = (u.summary ?? []).map(contentText).filter((text): text is string => text !== null).join("\n");
+        if (summary !== "") {
+          item.summary = truncate(summary);
+          patch.summary = item.summary;
+        }
+        if (status === "failed") {
+          item.error = u.status === "cancelled" ? "отменено" : (u.error ?? undefined);
+          patch.error = item.error;
+        }
+        if (status === "done") {
+          this.usageOf(chat).compactions += 1;
+          runtime.compactionAwaitingSize = item.id;
+          this.broadcastUsage(entry);
+        }
+        this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch });
+        this.scheduleSave(entry);
+        return;
+      }
+      case "compaction_summary_chunk": {
+        const u = update as unknown as { compactionId?: string; content?: ContentBlock };
+        const text = contentText(u.content);
+        if (text === null) return;
+        const item = this.compactionItem(entry, u.compactionId ?? "");
+        item.summary = truncate((item.summary ?? "") + text);
+        this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch: { summary: item.summary } });
+        this.scheduleSave(entry);
+        return;
+      }
       case "agent_message_chunk": {
         const text = contentText((update as unknown as { content: ContentBlock }).content);
         if (text === null) return;
@@ -1229,6 +1309,7 @@ export class ChatManager {
         }
         this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch });
         this.scheduleSave(entry);
+        if (call.status === "completed" || call.status === "failed") this.scheduleCursorUsage(entry);
         return;
       }
       case "plan": {
@@ -1278,6 +1359,104 @@ export class ChatManager {
       default:
         return;
     }
+  }
+
+  // ---- usage & compaction ----
+
+  private usageOf(chat: StoredChat, source?: UsageView["source"]): UsageView {
+    if (!chat.usage) chat.usage = { compactions: 0, source: source ?? "agent" };
+    if (source) chat.usage.source = source;
+    return chat.usage;
+  }
+
+  private broadcastUsage(entry: ChatEntry): void {
+    this.opts.broadcast({ type: "usage", chatId: entry.chat.id, usage: entry.chat.usage ?? null });
+    this.scheduleSave(entry);
+  }
+
+  private addSpent(entry: ChatEntry, turn: PromptUsage | null | undefined): void {
+    if (!turn || typeof turn !== "object") return;
+    const n = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+    const usage = this.usageOf(entry.chat);
+    const spent = usage.spent ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, thought: 0, total: 0 };
+    spent.input += n(turn.inputTokens);
+    spent.output += n(turn.outputTokens);
+    spent.cacheRead += n(turn.cachedReadTokens);
+    spent.cacheWrite += n(turn.cachedWriteTokens);
+    spent.thought += n(turn.thoughtTokens);
+    spent.total +=
+      n(turn.totalTokens) ||
+      n(turn.inputTokens) + n(turn.outputTokens) + n(turn.thoughtTokens) + n(turn.cachedReadTokens) + n(turn.cachedWriteTokens);
+    usage.spent = spent;
+    this.broadcastUsage(entry);
+  }
+
+  private compactionItem(entry: ChatEntry, compactionId: string): CompactionItem {
+    const { chat, runtime } = entry;
+    runtime.compactionItems ??= new Map();
+    const knownId = runtime.compactionItems.get(compactionId);
+    const known = knownId
+      ? chat.items.find((candidate): candidate is CompactionItem => candidate.kind === "compaction" && candidate.id === knownId)
+      : undefined;
+    if (known) return known;
+    const item: CompactionItem = { kind: "compaction", id: randomUUID(), status: "running", before: chat.usage?.used };
+    runtime.compactionItems.set(compactionId, item.id);
+    this.pushMarker(entry, item);
+    return item;
+  }
+
+  /** Adds a feed item that ends the current assistant/thought streams. */
+  private pushMarker(entry: ChatEntry, item: ChatItem): void {
+    entry.runtime.currentAssistantId = null;
+    entry.runtime.currentThoughtId = null;
+    entry.chat.items.push(item);
+    this.opts.broadcast({ type: "itemAdded", chatId: entry.chat.id, item });
+  }
+
+  private scheduleCursorUsage(entry: ChatEntry): void {
+    const runtime = entry.runtime;
+    if (runtime.agentUsage || runtime.usageTimer) return;
+    runtime.usageTimer = setTimeout(() => {
+      runtime.usageTimer = undefined;
+      this.refreshCursorUsage(entry);
+    }, 1200);
+  }
+
+  /** Cursor CLI reports no usage over ACP; its local session store has the context window status. */
+  private refreshCursorUsage(entry: ChatEntry): void {
+    const { chat, runtime } = entry;
+    if (runtime.usageTimer) {
+      clearTimeout(runtime.usageTimer);
+      runtime.usageTimer = undefined;
+    }
+    if (runtime.agentUsage || !chat.sessionId || this.entries.get(chat.id) !== entry) return;
+    const context = readCursorContext(chat.sessionId);
+    if (!context) return;
+    const summarized = (categories?: { id: string; tokens: number }[]): number =>
+      categories?.find((category) => category.id === "summarized_conversation")?.tokens ?? 0;
+    const previous = chat.usage?.source === "cursor-store" ? chat.usage : undefined;
+    const before = previous?.used;
+    const compacted =
+      previous !== undefined &&
+      (summarized(context.categories) > summarized(previous.categories) ||
+        (previous.messages !== undefined && context.messages < previous.messages));
+    const unchanged =
+      previous !== undefined &&
+      !compacted &&
+      previous.used === context.used &&
+      previous.size === context.size &&
+      previous.messages === context.messages;
+    if (unchanged) return;
+    const usage = this.usageOf(chat, "cursor-store");
+    usage.used = context.used;
+    usage.size = context.size;
+    usage.categories = context.categories;
+    usage.messages = context.messages;
+    if (compacted) {
+      usage.compactions += 1;
+      this.pushMarker(entry, { kind: "compaction", id: randomUUID(), status: "done", before, after: context.used });
+    }
+    this.broadcastUsage(entry);
   }
 
   private mapContent(content: ToolCallContent[] | undefined, chat?: StoredChat): ToolContent[] {

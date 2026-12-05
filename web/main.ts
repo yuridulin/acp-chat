@@ -185,6 +185,11 @@ function apply(message: HostMessage): void {
       state.queue = message.queue;
       renderComposer(view.composer, state, actions);
       return;
+    case "usage":
+      if (message.chatId !== state.activeId) return;
+      state.usage = message.usage;
+      renderComposer(view.composer, state, actions);
+      return;
     default:
       return;
   }

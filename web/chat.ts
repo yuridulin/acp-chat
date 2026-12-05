@@ -13,6 +13,7 @@ import type {
 import type { PlanEntry, ToolKind, ToolStatus } from "../src/acp/types";
 import { icon, type IconName } from "./icons";
 import { hookLinks, hydrateRich, prefetchRich, renderMarkdown } from "./markdown";
+import { formatTokens } from "./usage";
 
 export interface EmptyHeroInfo {
   status: ChatStatus;
@@ -606,6 +607,8 @@ function createItem(
       return createQuestion(item.id, item.question, chatId, actions);
     case "notice":
       return createNotice(item);
+    case "compaction":
+      return createCompaction(item);
   }
 }
 
@@ -720,6 +723,40 @@ function createNotice(item: Extract<ChatItem, { kind: "notice" }>): HTMLElement 
   const text = span("chat-notice-text", item.text);
   notice.append(text);
   return notice;
+}
+
+function createCompaction(item: Extract<ChatItem, { kind: "compaction" }>): HTMLElement {
+  const wrap = element("div", "chat-compaction");
+  wrap.dataset.id = item.id;
+  wrap.dataset.status = item.status;
+  wrap.dataset.open = "false";
+
+  let text: string;
+  if (item.status === "running") text = "Сжимаю контекст…";
+  else if (item.status === "failed") text = item.error ? `Не удалось сжать контекст: ${item.error}` : "Не удалось сжать контекст";
+  else text = "Контекст сжат";
+  const sizes =
+    item.status === "done" && item.before !== undefined && item.after !== undefined
+      ? ` · ${formatTokens(item.before)} → ${formatTokens(item.after)}`
+      : "";
+
+  const head = button("chat-compaction-head");
+  head.append(span(item.status === "running" ? "compaction-label shimmer" : "compaction-label", text + sizes));
+  wrap.append(head);
+  if (item.summary) {
+    head.append(icon("chevronRight", "compaction-chevron"));
+    head.setAttribute("aria-expanded", "false");
+    head.title = "Показать сводку";
+    head.addEventListener("click", () => {
+      const next = wrap.dataset.open !== "true";
+      wrap.dataset.open = String(next);
+      head.setAttribute("aria-expanded", String(next));
+    });
+    wrap.append(markdownNode(item.summary));
+  } else {
+    head.disabled = true;
+  }
+  return wrap;
 }
 
 function createPlan(item: Extract<ChatItem, { kind: "plan" }>): HTMLElement {

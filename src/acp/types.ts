@@ -41,6 +41,13 @@ export type SessionUpdate =
   | { sessionUpdate: "plan"; entries: PlanEntry[] }
   | { sessionUpdate: "available_commands_update"; availableCommands: AvailableCommand[] }
   | { sessionUpdate: "current_mode_update"; currentModeId: string }
+  | { sessionUpdate: "usage_update"; used: number; size: number; cost?: { amount: number; currency: string } | null }
+  | {
+      sessionUpdate: "compaction_update"; compactionId: string;
+      status: "in_progress" | "completed" | "failed" | "cancelled" | string;
+      summary?: ContentBlock[] | null; error?: string | null;
+    }
+  | { sessionUpdate: "compaction_summary_chunk"; compactionId: string; content: ContentBlock }
   | { sessionUpdate: string; [k: string]: unknown };
 
 export interface PermissionOption { optionId: string; name: string; kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" }
@@ -88,7 +95,11 @@ export interface SessionInfoResponse {
   _meta?: Record<string, unknown>;
 }
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
-export interface PromptResponse { stopReason: StopReason; _meta?: Record<string, unknown> }
+export interface PromptUsage {
+  inputTokens?: number; outputTokens?: number; totalTokens?: number;
+  thoughtTokens?: number; cachedReadTokens?: number; cachedWriteTokens?: number;
+}
+export interface PromptResponse { stopReason: StopReason; usage?: PromptUsage | null; _meta?: Record<string, unknown> }
 
 // ---- Elicitation (ACP standard, form/url modes) ----
 export interface ElicitationSchemaProperty {

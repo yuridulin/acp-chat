@@ -185,3 +185,25 @@ test("permission requests select allow_once", { timeout: 20000 }, async () => {
     await h.transport.kill();
   }
 });
+
+test("declared compaction support yields usage, compaction updates and turn usage", { timeout: 20000 }, async () => {
+  const h = createHarness();
+  try {
+    await h.session.initialize();
+    await h.session.newSession();
+
+    const result = await h.session.prompt(textPrompt("usage"));
+    assert.equal(result.usage?.inputTokens, 1200);
+    assert.equal(result.usage?.totalTokens, 181500);
+
+    const kinds = h.updates.map((update) => update.sessionUpdate);
+    assert.equal(kinds.filter((kind) => kind === "usage_update").length, 2);
+    assert.deepEqual(
+      h.updates.filter((update) => update.sessionUpdate === "compaction_update").map((update) => (update as { status?: string }).status),
+      ["in_progress", "completed"],
+    );
+    assert.equal(kinds.filter((kind) => kind === "compaction_summary_chunk").length, 2);
+  } finally {
+    await h.transport.kill();
+  }
+});

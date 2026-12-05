@@ -76,9 +76,10 @@ export class AcpSession {
           terminal: false,
           auth: { terminal: true },
           elicitation: { form: true },
+          session: { compaction: {} },
           _meta: { parameterizedModelPicker: true },
         },
-        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.1.2" },
+        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.3.0" },
         _meta: { "terminal-auth": true, parameterizedModelPicker: true },
       },
       REQUEST_TIMEOUT_MS

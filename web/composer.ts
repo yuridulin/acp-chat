@@ -12,6 +12,7 @@ import type { UiActions } from "./chat";
 import { icon, setIcon, type IconName } from "./icons";
 import { closeFloatingMenu, openMenu, openPopover, positionFloating, type MenuItem } from "./popover";
 import { parseModelValue, matchOption, uniqueBases, paramKeys, paramValues } from "./model-params";
+import { paintUsageButton, toggleUsagePopover } from "./usage";
 
 const DRAFT_DELAY = 300;
 const MIN_INPUT_HEIGHT = 24;
@@ -38,6 +39,7 @@ interface ComposerRefs {
   textarea: HTMLTextAreaElement;
   left: HTMLElement;
   attach: HTMLButtonElement;
+  usage: HTMLButtonElement;
   send: HTMLButtonElement;
   sendIcon: HTMLElement;
   stop: HTMLButtonElement;
@@ -117,6 +119,7 @@ export function renderComposer(
   renderControls(refs);
   renderQueue(refs);
   syncSend(refs);
+  paintUsageButton(refs.usage, state.usage);
 
   refs.reconnect.hidden = state.status !== "error";
   refs.reconnect.title = state.error ?? "Переподключиться к агенту";
@@ -152,6 +155,10 @@ function ensure(container: HTMLElement): ComposerRefs {
   attach.setAttribute("aria-label", "Добавить контекст");
   attach.append(icon("paperclip"));
 
+  const usage = element("button", "usage-btn");
+  usage.type = "button";
+  usage.hidden = true;
+
   const reconnect = element("button", "btn btn-sm");
   reconnect.type = "button";
   reconnect.textContent = "Переподключить";
@@ -176,7 +183,7 @@ function ensure(container: HTMLElement): ComposerRefs {
   stop.setAttribute("aria-label", "Остановить");
   stop.append(icon("stop"));
 
-  right.append(attach, settingsBtn, reconnect, send, stop);
+  right.append(usage, attach, settingsBtn, reconnect, send, stop);
   toolbar.append(left, right);
   box.append(chips, textarea, toolbar);
 
@@ -195,6 +202,7 @@ function ensure(container: HTMLElement): ComposerRefs {
     textarea,
     left,
     attach,
+    usage,
     send,
     sendIcon,
     stop,
@@ -208,6 +216,9 @@ function ensure(container: HTMLElement): ComposerRefs {
   };
 
   attach.addEventListener("click", () => openContextMenu(refs, attach));
+  usage.addEventListener("click", () => {
+    if (refs.state?.usage) toggleUsagePopover(usage, refs.state.usage);
+  });
   stop.addEventListener("click", () => refs.actions?.cancel(refs.chatId));
 
   textarea.addEventListener("input", () => {
