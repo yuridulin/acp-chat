@@ -10,6 +10,7 @@ import type { ChatItem, ContextItem } from "../webview/protocol";
 export interface StoredChat {
   id: string;
   title: string;
+  agentId?: string;
   sessionId?: string;
   createdAt: number;
   updatedAt: number;
@@ -58,6 +59,7 @@ function normalize(data: Record<string, unknown>): StoredChat {
   return {
     id: data.id as string,
     title: typeof data.title === "string" ? data.title : "New chat",
+    agentId: typeof data.agentId === "string" ? data.agentId : undefined,
     sessionId: typeof data.sessionId === "string" ? data.sessionId : undefined,
     createdAt: asNumber(data.createdAt, 0),
     updatedAt: asNumber(data.updatedAt, 0),

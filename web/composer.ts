@@ -1,19 +1,31 @@
-// Cursor-style composer: context chips, input, model/config pickers, send/stop/reconnect.
+// Cursor-style composer: image thumbs, file chips, @ file mentions, model & params popover, send/stop.
 
 import type {
   ChatStatus,
   ConfigOptionView,
   ContextItem,
+  FileSearchResult,
+  ModelView,
   WebviewState,
 } from "../src/webview/protocol";
 import type { UiActions } from "./chat";
-import { icon, setIcon } from "./icons";
-import { closeFloatingMenu, openMenu, openPopover, type MenuItem } from "./popover";
+import { icon, setIcon, type IconName } from "./icons";
+import { closeFloatingMenu, openMenu, openPopover, positionFloating, type MenuItem } from "./popover";
 import { parseModelValue, matchOption, uniqueBases, paramKeys, paramValues } from "./model-params";
 
 const DRAFT_DELAY = 300;
-const MIN_INPUT_HEIGHT = 22;
+const MIN_INPUT_HEIGHT = 24;
 const MAX_INPUT_HEIGHT = 180;
+
+interface MentionState {
+  start: number;
+  end: number;
+  query: string;
+  requestId: number;
+  files: FileSearchResult[];
+  selectedIndex: number;
+  popover: HTMLElement | null;
+}
 
 interface ComposerRefs {
   actions: UiActions | null;
@@ -21,19 +33,45 @@ interface ComposerRefs {
   chatId: string;
   status: ChatStatus;
   context: ContextItem[];
+  box: HTMLElement;
   chips: HTMLElement;
   textarea: HTMLTextAreaElement;
   left: HTMLElement;
+  attach: HTMLButtonElement;
   send: HTMLButtonElement;
   sendIcon: HTMLElement;
   stop: HTMLButtonElement;
   queueHost: HTMLElement;
   reconnect: HTMLButtonElement;
+  settingsBtn: HTMLButtonElement;
   draftTimer: number | null;
   lastChatId: string | null;
+  mention: MentionState | null;
+  controlsSignature: string;
 }
 
 const refsByContainer = new WeakMap<HTMLElement, ComposerRefs>();
+const localDrafts = new Map<string, string>();
+let activeComposerRefs: ComposerRefs | null = null;
+let mentionSeq = 0;
+
+/** Host-initiated draft replacement (e.g. a cancelled prompt returned to the input). */
+export function applyHostDraft(chatId: string, text: string): void {
+  localDrafts.set(chatId, text);
+  const refs = activeComposerRefs;
+  if (!refs || refs.chatId !== chatId) return;
+  refs.textarea.value = text;
+  autoGrow(refs.textarea);
+  syncSend(refs);
+}
+
+export function handleFileSearchResults(requestId: number, files: FileSearchResult[]): void {
+  const refs = activeComposerRefs;
+  if (!refs || !refs.mention || refs.mention.requestId !== requestId) return;
+  refs.mention.files = files;
+  refs.mention.selectedIndex = 0;
+  renderMentionPopover(refs);
+}
 
 export function renderComposer(
   container: HTMLElement,
@@ -41,17 +79,19 @@ export function renderComposer(
   actions: UiActions,
 ): void {
   const refs = ensure(container);
+  activeComposerRefs = refs;
   refs.state = state;
   refs.actions = actions;
 
   const activeId = state.activeId ?? "";
   const previousChatId = refs.chatId;
   if (previousChatId !== "" && previousChatId !== activeId) {
-    // Flush the draft of the chat we are leaving before showing the new one.
+    closeMention(refs);
     if (refs.draftTimer !== null) {
       window.clearTimeout(refs.draftTimer);
       refs.draftTimer = null;
     }
+    localDrafts.set(previousChatId, refs.textarea.value);
     refs.actions?.draft(previousChatId, refs.textarea.value);
   }
 
@@ -59,11 +99,19 @@ export function renderComposer(
   refs.status = state.status;
   refs.context = state.context;
 
+  // The textarea is the source of truth for the active chat: host state only seeds it
+  // when switching chats, so config/agent/status updates never clobber typed text.
   const switchedChat = refs.lastChatId !== state.activeId;
-  if (switchedChat || (document.activeElement !== refs.textarea && refs.draftTimer === null)) {
-    refs.textarea.value = state.draft;
+  if (switchedChat) {
+    refs.textarea.value = localDrafts.get(activeId) ?? state.draft;
   }
   refs.textarea.disabled = activeId === "";
+  refs.textarea.placeholder =
+    state.status === "running"
+      ? "Добавить уточнение…"
+      : state.status === "starting"
+        ? "Подключение… можно уже писать задачу"
+        : "Опишите задачу… (@ для файлов)";
   autoGrow(refs.textarea);
   syncChips(refs);
   renderControls(refs);
@@ -72,6 +120,7 @@ export function renderComposer(
 
   refs.reconnect.hidden = state.status !== "error";
   refs.reconnect.title = state.error ?? "Переподключиться к агенту";
+  refs.settingsBtn.hidden = state.status !== "error";
   refs.lastChatId = state.activeId;
 }
 
@@ -84,23 +133,35 @@ function ensure(container: HTMLElement): ComposerRefs {
 
   const box = element("div", "chat-box");
 
-  const chips = element("div", "chat-human-meta");
+  const chips = element("div", "composer-chips");
   chips.hidden = true;
 
   const textarea = element("textarea", "chat-input");
   textarea.rows = 1;
   textarea.spellcheck = false;
-  textarea.placeholder = "Опишите задачу…";
+  textarea.placeholder = "Опишите задачу… (@ для файлов)";
   textarea.setAttribute("aria-label", "Сообщение");
 
   const toolbar = element("div", "chat-toolbar");
   const left = element("div", "chat-toolbar-left");
   const right = element("div", "chat-toolbar-right");
 
-  const reconnect = element("button", "btn");
+  const attach = element("button", "icon-btn composer-attach");
+  attach.type = "button";
+  attach.title = "Добавить контекст";
+  attach.setAttribute("aria-label", "Добавить контекст");
+  attach.append(icon("paperclip"));
+
+  const reconnect = element("button", "btn btn-sm");
   reconnect.type = "button";
-  reconnect.textContent = "Reconnect";
+  reconnect.textContent = "Переподключить";
   reconnect.hidden = true;
+
+  const settingsBtn = element("button", "btn btn-sm");
+  settingsBtn.type = "button";
+  settingsBtn.textContent = "Настроить";
+  settingsBtn.title = "Открыть настройки агентов (acpChat.agents)";
+  settingsBtn.hidden = true;
 
   const send = element("button", "chat-send");
   send.type = "button";
@@ -114,9 +175,8 @@ function ensure(container: HTMLElement): ComposerRefs {
   stop.title = "Остановить";
   stop.setAttribute("aria-label", "Остановить");
   stop.append(icon("stop"));
-  stop.addEventListener("click", () => refs.actions?.cancel(refs.chatId));
 
-  right.append(stop, reconnect, send);
+  right.append(attach, settingsBtn, reconnect, send, stop);
   toolbar.append(left, right);
   box.append(chips, textarea, toolbar);
 
@@ -130,38 +190,204 @@ function ensure(container: HTMLElement): ComposerRefs {
     chatId: "",
     status: "idle",
     context: [],
+    box,
     chips,
     textarea,
     left,
+    attach,
     send,
     sendIcon,
     stop,
     queueHost,
     reconnect,
+    settingsBtn,
     draftTimer: null,
     lastChatId: null,
+    mention: null,
+    controlsSignature: "",
   };
+
+  attach.addEventListener("click", () => openContextMenu(refs, attach));
+  stop.addEventListener("click", () => refs.actions?.cancel(refs.chatId));
 
   textarea.addEventListener("input", () => {
     autoGrow(textarea);
     syncSend(refs);
     scheduleDraft(refs);
+    checkMentionTrigger(refs);
+  });
+
+  textarea.addEventListener("click", () => checkMentionTrigger(refs));
+  textarea.addEventListener("blur", () => {
+    window.setTimeout(() => {
+      if (refs.mention?.popover && !refs.mention.popover.matches(":hover")) {
+        closeMention(refs);
+      }
+    }, 140);
   });
 
   textarea.addEventListener("keydown", (event) => {
+    if (refs.mention && refs.mention.popover) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (refs.mention.files.length > 0) {
+          refs.mention.selectedIndex = (refs.mention.selectedIndex + 1) % refs.mention.files.length;
+          renderMentionPopover(refs);
+        }
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (refs.mention.files.length > 0) {
+          refs.mention.selectedIndex =
+            (refs.mention.selectedIndex - 1 + refs.mention.files.length) % refs.mention.files.length;
+          renderMentionPopover(refs);
+        }
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        const chosen = refs.mention.files[refs.mention.selectedIndex];
+        if (chosen) {
+          event.preventDefault();
+          acceptMention(refs, chosen);
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMention(refs);
+        return;
+      }
+    }
+
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     event.preventDefault();
     doSend(refs);
   });
 
   send.addEventListener("click", () => doSend(refs));
-
   reconnect.addEventListener("click", () => refs.actions?.reconnect(refs.chatId));
+  settingsBtn.addEventListener("click", () => refs.actions?.openSettings());
 
   hookDropTarget(box, refs);
   refsByContainer.set(container, refs);
   return refs;
 }
+
+// --------------------------------------------------------------- @ mentions
+
+function detectMention(value: string, cursor: number): { start: number; end: number; query: string } | null {
+  const before = value.slice(0, cursor);
+  const match = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[2];
+  const atPos = cursor - query.length - 1;
+  return { start: atPos, end: cursor, query };
+}
+
+function checkMentionTrigger(refs: ComposerRefs): void {
+  const cursor = refs.textarea.selectionStart ?? refs.textarea.value.length;
+  const detected = detectMention(refs.textarea.value, cursor);
+  if (!detected) {
+    closeMention(refs);
+    return;
+  }
+  const requestId = ++mentionSeq;
+  const prevPopover = refs.mention?.popover ?? null;
+  refs.mention = {
+    start: detected.start,
+    end: detected.end,
+    query: detected.query,
+    requestId,
+    files: refs.mention?.files ?? [],
+    selectedIndex: 0,
+    popover: prevPopover,
+  };
+  refs.actions?.searchFiles(requestId, detected.query);
+}
+
+function renderMentionPopover(refs: ComposerRefs): void {
+  const mention = refs.mention;
+  if (!mention) return;
+
+  if (!mention.popover) {
+    const pop = element("div", "floating-menu mention-picker");
+    document.body.append(pop);
+    mention.popover = pop;
+  }
+
+  const pop = mention.popover;
+  pop.replaceChildren();
+
+  const header = element("div", "menu-label");
+  header.textContent = mention.query ? `Файлы: @${mention.query}` : "Файлы проекта";
+  pop.append(header);
+
+  const list = element("div", "mention-list");
+  if (mention.files.length === 0) {
+    const note = element("div", "menu-note");
+    note.textContent = "Файлы не найдены";
+    list.append(note);
+  } else {
+    mention.files.forEach((file, idx) => {
+      const btn = element("button", "menu-item");
+      btn.type = "button";
+      if (idx === mention.selectedIndex) btn.classList.add("active");
+      btn.append(icon("file", "mention-icon"));
+      const lbl = element("span", "menu-item-label");
+      lbl.textContent = file.label;
+      btn.append(lbl);
+      if (file.relPath !== file.label) {
+        const sub = element("span", "menu-item-sub");
+        sub.textContent = file.relPath;
+        btn.append(sub);
+      }
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        acceptMention(refs, file);
+      });
+      list.append(btn);
+    });
+  }
+  pop.append(list);
+
+  const rect = refs.box.getBoundingClientRect();
+  const popWidth = Math.min(360, Math.max(220, rect.width));
+  pop.style.width = `${Math.round(popWidth)}px`;
+  pop.style.left = `${Math.round(Math.max(8, rect.left))}px`;
+  const popRect = pop.getBoundingClientRect();
+  const top = Math.max(8, rect.top - popRect.height - 6);
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function acceptMention(refs: ComposerRefs, file: FileSearchResult): void {
+  const mention = refs.mention;
+  if (!mention) return;
+  const val = refs.textarea.value;
+  const before = val.slice(0, mention.start);
+  const after = val.slice(mention.end);
+  const nextVal = (before + after).replace(/ {2,}/g, " ");
+  refs.textarea.value = nextVal;
+  const nextPos = Math.min(mention.start, nextVal.length);
+  refs.textarea.setSelectionRange(nextPos, nextPos);
+  closeMention(refs);
+  autoGrow(refs.textarea);
+  syncSend(refs);
+  scheduleDraft(refs);
+  if (refs.chatId !== "") {
+    refs.actions?.dropFiles(refs.chatId, [file.path]);
+  }
+  refs.textarea.focus();
+}
+
+function closeMention(refs: ComposerRefs): void {
+  if (refs.mention?.popover) {
+    refs.mention.popover.remove();
+  }
+  refs.mention = null;
+}
+
+// ------------------------------------------------------------- file drops
 
 function fileUriToPath(uri: string): string {
   let value = uri.replace(/^file:\/\//i, "");
@@ -233,14 +459,14 @@ function hookDropTarget(box: HTMLElement, refs: ComposerRefs): void {
       if (refs.chatId !== "") refs.actions?.dropFiles(refs.chatId, paths);
       return;
     }
-    const images = event.dataTransfer ? Array.from(event.dataTransfer.files).filter((f) => f.type.startsWith("image/")) : [];
+    const images = event.dataTransfer
+      ? Array.from(event.dataTransfer.files).filter((f) => f.type.startsWith("image/"))
+      : [];
     if (images.length > 0) {
       event.preventDefault();
       for (const img of images) readImageFile(img, refs);
     }
   });
-  // Paste of file URIs (copied from Explorer) becomes the same context chips;
-  // ordinary text paste falls through to the textarea untouched.
   box.addEventListener("paste", (event) => {
     const dt = event.clipboardData;
     const images = dt ? Array.from(dt.files).filter((f) => f.type.startsWith("image/")) : [];
@@ -269,12 +495,32 @@ function readImageFile(file: File, refs: ComposerRefs): void {
   reader.readAsDataURL(file);
 }
 
+// -------------------------------------------------- model & config helpers
+
+const MODEL_PARAM_IDS = new Set(["context", "effort", "reasoning", "reasoning_effort", "fast", "thinking"]);
+
+function isModelConfigOption(config: ConfigOptionView): boolean {
+  return config.category === "model" || config.id === "model";
+}
+
+function isModelParamOption(config: ConfigOptionView): boolean {
+  return (
+    config.category === "model_config" ||
+    config.category === "thought_level" ||
+    MODEL_PARAM_IDS.has(config.id.toLowerCase())
+  );
+}
+
+function isModeConfigOption(config: ConfigOptionView): boolean {
+  return config.category === "mode" || config.id === "mode";
+}
+
 function paramLabel(key: string): string {
-  switch (key) {
+  switch (key.toLowerCase()) {
     case "effort":
     case "reasoning":
     case "reasoning_effort":
-      return "Reasoning";
+      return "Effort";
     case "thinking":
       return "Thinking";
     case "fast":
@@ -286,28 +532,80 @@ function paramLabel(key: string): string {
   }
 }
 
+function modeIcon(value: string): IconName | null {
+  const v = value.toLowerCase();
+  if (v.includes("agent") || v.includes("code") || v.includes("build")) return "infinity";
+  if (v.includes("ask") || v.includes("chat")) return "chat";
+  if (v.includes("plan")) return "plan";
+  if (v.includes("debug")) return "bug";
+  return null;
+}
+
+function contextIcon(kind: ContextItem["kind"]): IconName {
+  switch (kind) {
+    case "folder":
+      return "folder";
+    case "selection":
+      return "code";
+    case "problem":
+      return "warning";
+    default:
+      return "file";
+  }
+}
+
+function shortContextName(label: string): string {
+  const normalized = label.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx === -1 ? label : normalized.slice(idx + 1) || label;
+}
+
 function renderControls(refs: ComposerRefs): void {
   const state = refs.state;
   if (!state) return;
 
+  const signature = JSON.stringify([
+    state.activeId,
+    state.status,
+    state.configOptions,
+    state.models,
+    state.currentModelId,
+    state.currentAgentId,
+  ]);
+  if (signature === refs.controlsSignature) return;
+  refs.controlsSignature = signature;
+
   refs.left.replaceChildren();
 
-  // Context "+" circle: opens a picker (file / folder / selection / problem).
-  const contextAdd = element("button", "icon-btn context-add");
-  contextAdd.type = "button";
-  contextAdd.title = "Добавить контекст";
-  contextAdd.setAttribute("aria-label", "Добавить контекст");
-  contextAdd.append(icon("plus"));
-  contextAdd.addEventListener("click", () => openContextMenu(refs, contextAdd));
-  refs.left.append(contextAdd);
+  const modeConfigs = state.configOptions.filter(
+    (c) => !isModelConfigOption(c) && !isModelParamOption(c),
+  );
+  const modelParams = state.configOptions.filter(isModelParamOption);
+  const hasModels =
+    state.models.length > 0 ||
+    state.configOptions.some(isModelConfigOption) ||
+    (state.currentModelId !== null && state.currentModelId !== "");
 
-  // Mode / agent pills first (value only, no "Mode:" prefix).
-  for (const config of state.configOptions) {
-    if (config.category === "model") continue;
+  // While connecting and before modes/models arrive, show a clear live connecting status.
+  if (state.status === "starting" && modeConfigs.length === 0 && !hasModels) {
+    const activeAgent = (state.agents ?? []).find((a) => a.id === state.currentAgentId) ?? state.agents?.[0];
+    const connecting = element("span", "composer-connecting");
+    connecting.append(element("span", "chat-spinner"));
+    const txt = element("span", "shimmer");
+    txt.textContent = activeAgent ? `Подключение к ${activeAgent.name}…` : "Подключение…";
+    connecting.append(txt);
+    refs.left.append(connecting);
+    return;
+  }
+
+  // Mode pills (e.g. ∞ Agent ∨).
+  for (const config of modeConfigs) {
     const option = config.options.find((item) => item.value === config.currentValue);
     const pill = element("button", "mode-pill");
     pill.type = "button";
     pill.title = config.name;
+    const mIcon = isModeConfigOption(config) ? modeIcon(config.currentValue) : null;
+    if (mIcon !== null) pill.append(icon(mIcon, "mode-pill-icon"));
     const label = element("span", "mode-pill-label");
     label.textContent = option?.name ?? config.currentValue;
     pill.append(label, icon("chevronDown", "pill-chevron"));
@@ -315,32 +613,91 @@ function renderControls(refs: ComposerRefs): void {
     refs.left.append(pill);
   }
 
-  // Model selector after the mode (real display name, not a slug).
-  const modelButton = element("button", "model-btn");
-  modelButton.type = "button";
-  modelButton.title = "Выбрать модель";
-  const modelLabel = element("span", "model-btn-name");
-  modelLabel.textContent = currentModelLabel(state);
-  modelButton.append(modelLabel, icon("chevronDown", "pill-chevron"));
-  modelButton.disabled = state.status === "running";
-  modelButton.addEventListener("click", () => openModelChooser(refs, modelButton));
-  refs.left.append(modelButton);
+  // Model selector (Cursor style: "Gemini 4 Neon High ∨" + full settings popover).
+  if (hasModels) {
+    const modelButton = element("button", "model-btn");
+    modelButton.type = "button";
+    modelButton.title = modelParams.length > 0 ? "Модель и параметры" : "Выбрать модель";
+    const parts = currentModelParts(state, modelParams);
+    const modelLabel = element("span", "model-btn-name");
+    modelLabel.textContent = parts.name;
+    modelButton.append(modelLabel);
+    if (parts.sub !== "") {
+      const sub = element("span", "model-btn-sub");
+      sub.textContent = parts.sub;
+      modelButton.append(sub);
+    }
+    modelButton.append(icon("chevronDown", "pill-chevron"));
+    modelButton.disabled = state.status === "running";
+    modelButton.addEventListener("click", () => openModelChooser(refs, modelButton));
+    refs.left.append(modelButton);
+  }
 }
 
-function currentModelLabel(state: WebviewState): string {
-  const model = state.models.find((item) => item.modelId === state.currentModelId);
-  if (model) return displayModelName(model.name);
-  const config = state.configOptions.find((item) => item.category === "model");
-  if (config) {
-    const parsed = parseModelValue(config.currentValue);
-    const name = displayModelName(parsed.base);
-    const effort = parsed.params.effort ?? parsed.params.reasoning ?? parsed.params.reasoning_effort;
-    return effort !== undefined ? name + " · " + effort : name;
+function currentModelParts(
+  state: WebviewState,
+  modelParams: ConfigOptionView[],
+): { name: string; sub: string } {
+  let name = "";
+  const modelConfig = state.configOptions.find(isModelConfigOption);
+  const currentId = modelConfig?.currentValue ?? state.currentModelId ?? "";
+
+  const modelObj = state.models.find((item) => item.modelId === currentId);
+  if (modelObj) {
+    name = prettyModelName(modelObj.name, modelObj.modelId);
+  } else if (modelConfig) {
+    const opt = modelConfig.options.find((o) => o.value === modelConfig.currentValue);
+    if (opt) {
+      name = prettyModelName(opt.name, opt.value);
+    } else {
+      const parsed = parseModelValue(modelConfig.currentValue);
+      name = prettyModelName(parsed.base, parsed.base);
+    }
+  } else if (currentId !== "") {
+    name = prettyModelName(currentId, currentId);
+  } else {
+    name = "Модель";
   }
-  if (state.currentModelId !== null && state.currentModelId !== "") {
-    return displayModelName(state.currentModelId);
+
+  // Build concise muted suffix from active thought_level / fast params (Cursor style).
+  const subParts: string[] = [];
+  const effortParam = modelParams.find(
+    (p) => p.category === "thought_level" || ["effort", "reasoning", "reasoning_effort"].includes(p.id.toLowerCase()),
+  );
+  if (effortParam) {
+    const opt = effortParam.options.find((o) => o.value === effortParam.currentValue);
+    const label = opt?.name ?? capitalize(effortParam.currentValue);
+    if (label && label.toLowerCase() !== "none" && label.toLowerCase() !== "off") {
+      subParts.push(label);
+    }
   }
-  return "Модель";
+  const fastParam = modelParams.find((p) => p.id.toLowerCase() === "fast");
+  if (fastParam && fastParam.currentValue === "true" && fastParam.options.length > 1) {
+    subParts.push("Fast");
+  }
+
+  if (subParts.length > 0) {
+    return { name, sub: subParts.join(" · ") };
+  }
+
+  // Fallback for bracket-encoded model values without separate configOptions.
+  const parsed = parseModelValue(currentId);
+  const fallbackEffort = parsed.params.effort ?? parsed.params.reasoning ?? parsed.params.reasoning_effort;
+  if (fallbackEffort) {
+    return { name, sub: capitalize(fallbackEffort) };
+  }
+
+  return splitModelAndTier(name);
+}
+
+function splitModelAndTier(name: string): { name: string; sub: string } {
+  const m = /^(.*?)\s+(Low|Medium|High|Extra High|Xhigh|Max|Fast|Thinking)$/i.exec(name);
+  if (!m) return { name, sub: "" };
+  return { name: m[1], sub: m[2] };
+}
+
+function capitalize(s: string): string {
+  return s === "" ? "" : s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
 }
 
 function openContextMenu(refs: ComposerRefs, anchor: HTMLElement): void {
@@ -350,21 +707,32 @@ function openContextMenu(refs: ComposerRefs, anchor: HTMLElement): void {
     { label: "Выделение", icon: "code", onSelect: () => refs.actions?.addContextRequest("selection") },
     { label: "Проблему", icon: "warning", onSelect: () => refs.actions?.addContextRequest("problem") },
   ];
-  openMenu(items, anchor, { prefer: "above", align: "left" });
+  openMenu(items, anchor, { prefer: "above", align: "right" });
 }
+
+// -------------------------------------------------- Cursor-style Model + Params Popover
 
 function openModelChooser(refs: ComposerRefs, anchor: HTMLElement): void {
   const state = refs.state;
   if (!state) return;
 
-  if (state.models.length > 0) {
-    openModelPicker(refs, anchor);
+  const modelParams = state.configOptions.filter((c) => isModelParamOption(c) && c.options.length > 1);
+  const models = resolvedModelList(state);
+
+  if (modelParams.length > 0) {
+    openModelSettingsPopover(refs, modelParams, models, anchor);
     return;
   }
 
-  const modelConfig = state.configOptions.find((config) => config.category === "model");
-  if (modelConfig) {
+  // Legacy bracket-encoded multiple variants for same base (if any server sends them).
+  const modelConfig = state.configOptions.find(isModelConfigOption);
+  if (modelConfig && hasBracketVariants(modelConfig)) {
     openParameterizedPicker(refs, modelConfig, anchor);
+    return;
+  }
+
+  if (models.length > 0) {
+    openModelListPopover(refs, models, anchor);
     return;
   }
 
@@ -374,9 +742,185 @@ function openModelChooser(refs: ComposerRefs, anchor: HTMLElement): void {
   });
 }
 
-function openModelPicker(refs: ComposerRefs, anchor: HTMLElement): void {
+function resolvedModelList(state: WebviewState): ModelView[] {
+  if (state.models.length > 0) return state.models;
+  const mc = state.configOptions.find(isModelConfigOption);
+  if (!mc) return [];
+  return mc.options.map((o) => ({ modelId: o.value, name: o.name, description: o.description }));
+}
+
+function hasBracketVariants(config: ConfigOptionView): boolean {
+  const values = config.options.map((o) => o.value);
+  const parsed = parseModelValue(config.currentValue);
+  return paramKeys(values, parsed.base).some((k) => paramValues(values, parsed.base, k).length > 1);
+}
+
+/**
+ * Cursor-style two-pane (or adaptive drill-down on narrow sidebars) model settings popover:
+ *   Context   300K  >
+ *   Effort    High  >
+ *   Fast      Off   >
+ *   ─────────────────
+ *   Model     Gemini 4 Neon >
+ */
+function openModelSettingsPopover(
+  refs: ComposerRefs,
+  modelParams: ConfigOptionView[],
+  models: ModelView[],
+  anchor: HTMLElement,
+): void {
   const state = refs.state;
   if (!state) return;
+
+  const currentParts = currentModelParts(state, modelParams);
+  const anchorRect = anchor.getBoundingClientRect();
+  const MAIN_WIDTH = 214;
+  const SUB_WIDTH = 250;
+  const roomRight = window.innerWidth - (anchorRect.left + MAIN_WIDTH) - 8;
+  const roomLeft = anchorRect.left - 8;
+  // Flyout beside the list when it fits, above it in narrow sidebars, else drill down in place.
+  const side: "right" | "left" | "top" | null =
+    roomRight >= SUB_WIDTH + 6
+      ? "right"
+      : roomLeft >= SUB_WIDTH + 6
+        ? "left"
+        : anchorRect.top >= 380 && window.innerWidth >= SUB_WIDTH + 16
+          ? "top"
+          : null;
+
+  const shell = element("div", "model-settings-shell");
+  if (side !== null) shell.classList.add("flyout", `flyout-${side}`);
+  const mainPane = element("div", "model-settings-main");
+  const subPane = element("div", "model-settings-sub");
+  subPane.hidden = true;
+
+  let activeKey: string | null = null;
+  let activeRow: HTMLButtonElement | null = null;
+  let hoverTimer = 0;
+  const setActiveRow = (btn: HTMLButtonElement | null): void => {
+    if (activeRow) activeRow.classList.remove("active");
+    activeRow = btn;
+    if (activeRow) activeRow.classList.add("active");
+  };
+
+  const showSub = (key: string, content: HTMLElement, title: string): void => {
+    if (activeKey === key && !subPane.hidden) return;
+    activeKey = key;
+    subPane.replaceChildren();
+    if (side === null) {
+      const back = element("button", "model-sub-back");
+      back.type = "button";
+      back.append(icon("chevronRight", "back-chevron"), spanText(title));
+      back.addEventListener("click", () => {
+        activeKey = null;
+        subPane.hidden = true;
+        mainPane.hidden = false;
+        setActiveRow(null);
+      });
+      subPane.append(back);
+    }
+    subPane.append(content);
+    subPane.hidden = false;
+    if (side === null) mainPane.hidden = true;
+    if (side === "top") {
+      subPane.style.left = "";
+      const overflow = subPane.getBoundingClientRect().right - (window.innerWidth - 8);
+      if (overflow > 0) subPane.style.left = `${-overflow}px`;
+    }
+  };
+
+  const bindRow = (row: HTMLButtonElement, key: string, open: () => void): void => {
+    row.addEventListener("click", () => {
+      window.clearTimeout(hoverTimer);
+      open();
+    });
+    if (side === null) return;
+    // Hover intent: crossing a row on the way to the flyout must not switch it.
+    row.addEventListener("mouseenter", () => {
+      window.clearTimeout(hoverTimer);
+      if (activeKey === key) return;
+      hoverTimer = window.setTimeout(open, activeKey === null ? 0 : 160);
+    });
+    row.addEventListener("mouseleave", () => window.clearTimeout(hoverTimer));
+  };
+  subPane.addEventListener("mouseenter", () => window.clearTimeout(hoverTimer));
+
+  for (const param of modelParams) {
+    const curOpt = param.options.find((o) => o.value === param.currentValue);
+    const row = element("button", "model-settings-row");
+    row.type = "button";
+    const leftLbl = element("span", "model-settings-key");
+    leftLbl.textContent = param.name || paramLabel(param.id);
+    const rightVal = element("span", "model-settings-val");
+    rightVal.textContent = curOpt?.name ?? capitalize(param.currentValue);
+    row.append(leftLbl, rightVal, icon("chevronRight", "model-settings-chevron"));
+
+    bindRow(row, param.id, () => {
+      setActiveRow(row);
+      showSub(param.id, buildParamOptionsList(refs, param), leftLbl.textContent ?? "");
+    });
+    mainPane.append(row);
+  }
+
+  if (models.length > 0) {
+    mainPane.append(element("div", "menu-sep"));
+
+    const modelRow = element("button", "model-settings-row");
+    modelRow.type = "button";
+    const key = element("span", "model-settings-key");
+    key.textContent = "Model";
+    const val = element("span", "model-settings-val");
+    val.textContent = currentParts.name;
+    modelRow.append(key, val, icon("chevronRight", "model-settings-chevron"));
+
+    bindRow(modelRow, "\u0000model", () => {
+      setActiveRow(modelRow);
+      const { node, input } = buildModelListBox(refs, models);
+      showSub("\u0000model", node, "Model");
+      input.focus({ preventScroll: true });
+    });
+    mainPane.append(modelRow);
+  }
+
+  shell.append(mainPane, subPane);
+  openPopover(shell, anchor, { prefer: "above", align: "left", bare: true });
+}
+
+function buildParamOptionsList(refs: ComposerRefs, param: ConfigOptionView): HTMLElement {
+  const wrap = element("div", "param-sub-list");
+  if (param.description) wrap.title = param.description;
+  for (const opt of param.options) {
+    const active = opt.value === param.currentValue;
+    const btn = element("button", "menu-item");
+    btn.type = "button";
+    if (opt.description) btn.title = opt.description;
+    if (active) btn.classList.add("active");
+    const lbl = element("span", "menu-item-label");
+    lbl.textContent = opt.name || capitalize(opt.value);
+    btn.append(lbl);
+    if (active) btn.append(icon("check", "menu-item-check"));
+    btn.addEventListener("click", () => {
+      closeFloatingMenu();
+      refs.actions?.setConfig(refs.chatId, param.id, opt.value);
+    });
+    wrap.append(btn);
+  }
+  return wrap;
+}
+
+function openModelListPopover(refs: ComposerRefs, models: ModelView[], anchor: HTMLElement): void {
+  const { node, input } = buildModelListBox(refs, models);
+  openPopover(node, anchor, { prefer: "above", align: "left" });
+  input.focus();
+}
+
+function buildModelListBox(
+  refs: ComposerRefs,
+  models: ModelView[],
+): { node: HTMLElement; input: HTMLInputElement } {
+  const state = refs.state;
+  const currentId =
+    state?.configOptions.find(isModelConfigOption)?.currentValue ?? state?.currentModelId ?? "";
 
   const box = element("div", "model-picker");
 
@@ -392,25 +936,32 @@ function openModelPicker(refs: ComposerRefs, anchor: HTMLElement): void {
   const list = element("div", "model-picker-list");
   list.setAttribute("role", "menu");
 
-  const models = state.models;
-  const paint = (query: string): void => {
-    list.replaceChildren();
-    const needle = query.trim().toLowerCase();
-    let visible = 0;
+  const isCursorModel = (m: ModelView): boolean => {
+    const id = m.modelId.toLowerCase();
+    return id.startsWith("composer") || id.startsWith("grok");
+  };
+  const isAutoModel = (m: ModelView): boolean => {
+    const id = m.modelId.toLowerCase();
+    return id === "default" || id === "default[]" || m.name.toLowerCase() === "auto";
+  };
 
-    for (const model of models) {
-      const haystack = `${model.name} ${model.description ?? ""} ${model.modelId}`.toLowerCase();
-      if (needle !== "" && !haystack.includes(needle)) continue;
-      visible += 1;
-
-      const active = model.modelId === state.currentModelId;
+  const renderGroup = (heading: string | null, group: ModelView[]): void => {
+    if (group.length === 0) return;
+    if (heading) {
+      const lbl = element("div", "menu-label");
+      lbl.textContent = heading;
+      list.append(lbl);
+    }
+    for (const model of group) {
+      const active = model.modelId === currentId;
       const button = element("button", "menu-item");
       button.type = "button";
       button.setAttribute("role", "menuitem");
       if (active) button.classList.add("active");
 
+      const pretty = prettyModelName(model.name, model.modelId);
       const label = element("span", "menu-item-label");
-      label.textContent = displayModelName(model.name);
+      label.textContent = pretty;
       button.append(label);
 
       if (model.description !== undefined && model.description !== "") {
@@ -426,11 +977,41 @@ function openModelPicker(refs: ComposerRefs, anchor: HTMLElement): void {
       });
       list.append(button);
     }
+  };
 
-    if (visible === 0) {
+  const paint = (query: string): void => {
+    list.replaceChildren();
+    const needle = query.trim().toLowerCase();
+    const filtered = models.filter((model) => {
+      if (needle === "") return true;
+      const haystack = `${prettyModelName(model.name, model.modelId)} ${model.name} ${model.description ?? ""} ${model.modelId}`.toLowerCase();
+      return haystack.includes(needle);
+    });
+
+    if (filtered.length === 0) {
       const note = element("div", "menu-note");
       note.textContent = models.length === 0 ? "Нет доступных моделей" : "Ничего не найдено";
       list.append(note);
+      return;
+    }
+
+    if (needle !== "") {
+      renderGroup(null, filtered);
+      return;
+    }
+
+    const autos = filtered.filter(isAutoModel);
+    const cursorModels = filtered.filter((m) => !isAutoModel(m) && isCursorModel(m));
+    const others = filtered.filter((m) => !isAutoModel(m) && !isCursorModel(m));
+
+    if (cursorModels.length > 0 && others.length > 0) {
+      renderGroup(null, autos);
+      if (autos.length > 0) list.append(element("div", "menu-sep"));
+      renderGroup("Cursor Models", cursorModels);
+      list.append(element("div", "menu-sep"));
+      renderGroup("Other Models", others);
+    } else {
+      renderGroup(null, filtered);
     }
   };
 
@@ -443,8 +1024,7 @@ function openModelPicker(refs: ComposerRefs, anchor: HTMLElement): void {
   });
 
   box.append(search, list);
-  openPopover(box, anchor, { prefer: "above", align: "left" });
-  input.focus();
+  return { node: box, input };
 }
 
 function openParameterizedPicker(refs: ComposerRefs, config: ConfigOptionView, anchor: HTMLElement): void {
@@ -469,7 +1049,6 @@ function openParameterizedPicker(refs: ComposerRefs, config: ConfigOptionView, a
     }
   };
 
-  // Parameter controls for the current base (reasoning, thinking, fast, context...).
   const keys = paramKeys(values, parsed.base);
   if (keys.length > 0) {
     const head = element("div", "menu-label");
@@ -532,6 +1111,7 @@ function openConfigMenu(refs: ComposerRefs, configId: string, anchor: HTMLElemen
   for (const option of config.options) {
     items.push({
       label: option.name,
+      icon: isModeConfigOption(config) ? (modeIcon(option.value) ?? undefined) : undefined,
       active: option.value === config.currentValue,
       onSelect: () => refs.actions?.setConfig(refs.chatId, config.id, option.value),
     });
@@ -541,56 +1121,76 @@ function openConfigMenu(refs: ComposerRefs, configId: string, anchor: HTMLElemen
   openMenu(items, anchor, { prefer: "above", align: "left" });
 }
 
+// -------------------------------------------------- context chips & image thumbs
+
 function syncChips(refs: ComposerRefs): void {
   const context = refs.context;
   refs.chips.replaceChildren();
   refs.chips.hidden = context.length === 0;
+  if (context.length === 0) return;
+
+  const images: { item: ContextItem; index: number }[] = [];
+  const others: { item: ContextItem; index: number }[] = [];
 
   context.forEach((item, index) => {
-    const badge = element("span", "chat-badge");
-    badge.title = item.label;
-    badge.style.maxWidth = "100%";
-
     if (item.kind === "image" && item.data !== undefined) {
-      const thumb = element("img", "chat-badge-thumb");
-      thumb.src = "data:" + (item.mimeType ?? "image/png") + ";base64," + item.data;
-      thumb.alt = item.label;
-      badge.append(thumb);
+      images.push({ item, index });
+    } else {
+      others.push({ item, index });
     }
-    const label = element("span");
-    label.textContent = item.label;
-    label.style.overflow = "hidden";
-    label.style.textOverflow = "ellipsis";
-    label.style.whiteSpace = "nowrap";
-    label.style.maxWidth = "220px";
-
-    const remove = element("button", "chat-badge-remove");
-    remove.type = "button";
-    remove.title = "Удалить";
-    remove.setAttribute("aria-label", `Удалить ${item.label}`);
-    remove.style.display = "inline-flex";
-    remove.style.alignItems = "center";
-    remove.style.padding = "0";
-    remove.style.margin = "0 0 0 2px";
-    remove.style.border = "0";
-    remove.style.background = "transparent";
-    remove.style.color = "inherit";
-    remove.style.cursor = "pointer";
-    const close = icon("close");
-    close.style.width = "10px";
-    close.style.height = "10px";
-    remove.append(close);
-
-    remove.addEventListener("click", () => {
-      refs.actions?.removeContext(refs.chatId, index);
-    });
-
-    badge.append(label, remove);
-    refs.chips.append(badge);
   });
+
+  // Render screenshots as Cursor-style rounded square thumbnails (38x38) with hover ×.
+  if (images.length > 0) {
+    const thumbRow = element("div", "composer-thumbs");
+    for (const { item, index } of images) {
+      const wrap = element("div", "composer-img-wrap");
+      wrap.title = item.label;
+
+      const thumb = element("img", "chat-img-thumb");
+      thumb.src = "data:" + (item.mimeType ?? "image/png") + ";base64," + (item.data ?? "");
+      thumb.alt = item.label;
+
+      const remove = element("button", "composer-img-remove");
+      remove.type = "button";
+      remove.title = "Удалить";
+      remove.setAttribute("aria-label", `Удалить ${item.label}`);
+      remove.append(icon("close"));
+      remove.addEventListener("click", () => refs.actions?.removeContext(refs.chatId, index));
+
+      wrap.append(thumb, remove);
+      thumbRow.append(wrap);
+    }
+    refs.chips.append(thumbRow);
+  }
+
+  // Render files/folders/selections as clean Cursor blue context chips.
+  if (others.length > 0) {
+    const chipRow = element("div", "composer-chip-row");
+    for (const { item, index } of others) {
+      const badge = element("span", "chat-badge");
+      badge.title = item.path ?? item.label;
+      badge.append(icon(contextIcon(item.kind), "chat-badge-icon"));
+
+      const label = element("span", "chat-badge-label");
+      label.textContent = shortContextName(item.label);
+
+      const remove = element("button", "chat-badge-remove");
+      remove.type = "button";
+      remove.title = "Удалить";
+      remove.setAttribute("aria-label", `Удалить ${item.label}`);
+      remove.append(icon("close"));
+      remove.addEventListener("click", () => refs.actions?.removeContext(refs.chatId, index));
+
+      badge.append(label, remove);
+      chipRow.append(badge);
+    }
+    refs.chips.append(chipRow);
+  }
 }
 
 function scheduleDraft(refs: ComposerRefs): void {
+  if (refs.chatId !== "") localDrafts.set(refs.chatId, refs.textarea.value);
   if (refs.draftTimer !== null) window.clearTimeout(refs.draftTimer);
   refs.draftTimer = window.setTimeout(() => {
     refs.draftTimer = null;
@@ -602,12 +1202,14 @@ function doSend(refs: ComposerRefs): void {
   const text = refs.textarea.value.trim();
   if (refs.chatId === "" || text === "") return;
 
+  closeMention(refs);
   if (refs.draftTimer !== null) {
     window.clearTimeout(refs.draftTimer);
     refs.draftTimer = null;
   }
 
   refs.actions?.send(refs.chatId, text, refs.context);
+  localDrafts.set(refs.chatId, "");
   refs.textarea.value = "";
   autoGrow(refs.textarea);
   syncSend(refs);
@@ -616,13 +1218,15 @@ function doSend(refs: ComposerRefs): void {
 
 function syncSend(refs: ComposerRefs): void {
   const hasText = refs.textarea.value.trim() !== "";
+  const running = refs.status === "running";
   refs.send.disabled = refs.chatId === "" || !hasText;
   refs.send.dataset.state = hasText ? "ready" : "idle";
-  const label = refs.status === "running" ? "В очередь (Enter)" : "Отправить (Enter)";
+  refs.send.hidden = running && !hasText;
+  const label = running ? "В очередь (Enter)" : "Отправить (Enter)";
   refs.send.title = label;
   refs.send.setAttribute("aria-label", label);
   setIcon(refs.sendIcon, "arrowUp");
-  refs.stop.hidden = refs.status !== "running";
+  refs.stop.hidden = !running;
 }
 
 function renderQueue(refs: ComposerRefs): void {
@@ -667,9 +1271,19 @@ const MODEL_BRANDS: Record<string, string> = {
   hy4: "HY4",
 };
 
+/** Prefer human-formatted server name when it already has spaces/casing (e.g. "Gemini 4 Neon"), else format slug. */
+function prettyModelName(name: string, modelId: string): string {
+  const trimmed = name.trim();
+  if (trimmed !== "" && (trimmed.includes(" ") || trimmed === "Auto")) {
+    return trimmed;
+  }
+  return displayModelName(trimmed || parseModelValue(modelId).base);
+}
+
 function displayModelName(full: string): string {
-  const slash = full.indexOf("/");
-  const slug = (slash === -1 ? full : full.slice(slash + 1)).trim();
+  const clean = parseModelValue(full).base;
+  const slash = clean.indexOf("/");
+  const slug = (slash === -1 ? clean : clean.slice(slash + 1)).trim();
   if (slug === "") return full;
 
   const words: string[] = [];
@@ -692,6 +1306,12 @@ function displayModelName(full: string): string {
     words.push(token.charAt(0).toUpperCase() + token.slice(1));
   }
   return words.join(" ");
+}
+
+function spanText(text: string): HTMLSpanElement {
+  const s = document.createElement("span");
+  s.textContent = text;
+  return s;
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(

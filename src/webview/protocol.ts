@@ -68,10 +68,12 @@ export type ChatItem =
 export interface TabInfo { id: string; title: string; status: ChatStatus }
 
 export interface ConfigOptionView {
-  id: string; name: string; category?: string; currentValue: string;
-  options: { value: string; name: string }[];
+  id: string; name: string; category?: string; description?: string; currentValue: string;
+  options: { value: string; name: string; description?: string }[];
 }
 export interface ModelView { modelId: string; name: string; description?: string }
+export interface AgentProfileView { id: string; name: string; command: string }
+export interface FileSearchResult { label: string; relPath: string; path: string }
 
 export interface WebviewState {
   tabs: TabInfo[];
@@ -81,11 +83,15 @@ export interface WebviewState {
   context: ContextItem[];
   status: ChatStatus;
   error?: string;
+  agents: AgentProfileView[];
+  currentAgentId: string | null;
   configOptions: ConfigOptionView[];
   models: ModelView[];
   currentModelId: string | null;
   permissionMode: string;
   queue: QueueItemView[];
+  /** Local workspace folders with forward slashes; used to show project-relative paths. */
+  workspaceRoots?: string[];
 }
 
 // host -> webview
@@ -98,8 +104,11 @@ export type HostMessage =
   | { type: "status"; chatId: string; status: ChatStatus; error?: string }
   | { type: "context"; chatId: string; context: ContextItem[] }
   | { type: "config"; chatId: string; configOptions: ConfigOptionView[]; models: ModelView[]; currentModelId: string | null }
+  | { type: "agents"; chatId: string; agents: AgentProfileView[]; currentAgentId: string | null }
   | { type: "draft"; chatId: string; draft: string }
-  | { type: "queue"; chatId: string; queue: QueueItemView[] };
+  | { type: "queue"; chatId: string; queue: QueueItemView[] }
+  | { type: "fileSearchResults"; requestId: number; files: FileSearchResult[] }
+  | { type: "batch"; messages: HostMessage[] };
 
 // webview -> host
 export type WebviewMessage =
@@ -111,13 +120,16 @@ export type WebviewMessage =
   | { type: "selectTab"; chatId: string }
   | { type: "renameTab"; chatId: string; title: string }
   | { type: "answerQuestion"; chatId: string; questionId: string; answer: QuestionAnswer }
+  | { type: "setAgent"; chatId: string; agentId: string }
   | { type: "setModel"; chatId: string; modelId: string }
   | { type: "setConfig"; chatId: string; configId: string; value: string }
   | { type: "openFile"; path: string; line?: number }
   | { type: "openDiff"; path: string; oldText: string; newText: string }
   | { type: "openUrl"; url: string }
+  | { type: "openSettings" }
   | { type: "removeContext"; chatId: string; index: number }
   | { type: "addContextRequest"; kind: "file" | "folder" | "selection" | "problem" }
+  | { type: "searchFiles"; requestId: number; query: string }
   | { type: "dropFiles"; chatId: string; paths: string[] }
   | { type: "addImage"; chatId: string; data: string; mimeType: string; label: string }
   | { type: "clearQueue"; chatId: string }
@@ -127,8 +139,8 @@ export type WebviewMessage =
 
 export function configToView(options: ConfigOption[] | null | undefined): ConfigOptionView[] {
   return (options ?? []).map((o) => ({
-    id: o.id, name: o.name, category: o.category, currentValue: o.currentValue,
-    options: o.options.map((x) => ({ value: x.value, name: x.name })),
+    id: o.id, name: o.name, category: o.category, description: o.description, currentValue: o.currentValue,
+    options: o.options.map((x) => ({ value: x.value, name: x.name, description: x.description })),
   }));
 }
 

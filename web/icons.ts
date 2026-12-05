@@ -87,6 +87,12 @@ const ICONS = {
     '<svg viewBox="0 0 16 16" fill="none"><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
   checkCircle:
     '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.2"/><path d="M5.6 8.2l1.6 1.6 3.2-3.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  circle:
+    '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.25"/></svg>',
+  circleProgress:
+    '<svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.25" stroke-dasharray="20 14" stroke-linecap="round"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>',
+  sparkle:
+    '<svg viewBox="0 0 16 16" fill="none"><path d="M8 2.2v11.6M2.2 8h11.6M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>',
   code:
     '<svg viewBox="0 0 16 16" fill="none"><path d="M5.5 4.8L2.4 8l3.1 3.2M10.5 4.8L13.6 8l-3.1 3.2M9 3.4L7 12.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   eye:

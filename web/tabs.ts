@@ -17,23 +17,48 @@ export function renderTabs(
   actions: TabsActions,
 ): void {
   container.replaceChildren();
+  container.setAttribute("role", "tablist");
 
   for (const tab of tabs) {
     const active = tab.id === activeId;
-    const el = document.createElement("button");
-    el.type = "button";
+    const el = document.createElement("div");
     el.className = active ? "chat-tab active" : "chat-tab";
     el.dataset.id = tab.id;
+    el.dataset.status = tab.status;
     el.title = tab.title;
+    el.tabIndex = 0;
     el.setAttribute("role", "tab");
     el.setAttribute("aria-selected", String(active));
     el.addEventListener("click", () => actions.selectTab(tab.id));
+    el.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        actions.selectTab(tab.id);
+      }
+    });
 
-    const dot = document.createElement("span");
-    dot.className = "chat-status-dot";
-    dot.dataset.status = tab.status;
-    dot.title = statusLabel(tab.status);
-    el.append(dot);
+    if (tab.status === "starting") {
+      const spin = document.createElement("span");
+      spin.className = "chat-spinner";
+      spin.title = statusLabel(tab.status);
+      el.append(spin);
+    } else if (tab.status === "running") {
+      const dot = document.createElement("span");
+      dot.className = "chat-status-dot";
+      dot.dataset.status = "running";
+      dot.title = statusLabel(tab.status);
+      el.append(dot);
+    } else if (tab.status === "error") {
+      const dot = document.createElement("span");
+      dot.className = "chat-status-dot";
+      dot.dataset.status = "error";
+      dot.title = statusLabel(tab.status);
+      el.append(dot);
+    } else {
+      const mark = icon("sparkle", "chat-tab-icon");
+      mark.title = statusLabel(tab.status);
+      el.append(mark);
+    }
 
     const title = document.createElement("span");
     title.className = "chat-title";
@@ -70,7 +95,7 @@ function statusLabel(status: TabInfo["status"]): string {
     case "running":
       return "Выполняется";
     case "starting":
-      return "Запуск";
+      return "Подключение…";
     case "error":
       return "Ошибка";
     default:

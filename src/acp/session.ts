@@ -76,8 +76,9 @@ export class AcpSession {
           terminal: false,
           auth: { terminal: true },
           elicitation: { form: true },
+          _meta: { parameterizedModelPicker: true },
         },
-        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.1.0" },
+        clientInfo: this.opts.clientInfo ?? { name: "acp-chat", version: "0.1.2" },
         _meta: { "terminal-auth": true, parameterizedModelPicker: true },
       },
       REQUEST_TIMEOUT_MS
@@ -131,19 +132,30 @@ export class AcpSession {
     await this.client.request("authenticate", { methodId });
   }
 
-  async setConfigOption(configId: string, value: string): Promise<void> {
+  async setConfigOption(configId: string, value: string): Promise<ConfigOption[] | null> {
     const sessionId = this.requireSessionId();
-    await this.client.request("session/set_config_option", { sessionId, configId, value });
+    const res = await this.client.request<{ configOptions?: ConfigOption[] | null } | null>(
+      "session/set_config_option",
+      { sessionId, configId, value },
+    );
+    return Array.isArray(res?.configOptions) ? res.configOptions : null;
   }
 
-  async setModel(modelId: string): Promise<void> {
+  /** `modelConfigId` routes the change through the session's model config option when it has one. */
+  async setModel(modelId: string, modelConfigId?: string): Promise<ConfigOption[] | null> {
     const sessionId = this.requireSessionId();
+    if (modelConfigId) {
+      return this.setConfigOption(modelConfigId, modelId);
+    }
     try {
-      await this.client.request("session/set_model", { sessionId, modelId });
+      const res = await this.client.request<{ configOptions?: ConfigOption[] | null } | null>(
+        "session/set_model",
+        { sessionId, modelId },
+      );
+      return Array.isArray(res?.configOptions) ? res.configOptions : null;
     } catch (err) {
       if (err instanceof JsonRpcError && err.code === -32601) {
-        await this.setConfigOption("model", modelId);
-        return;
+        return this.setConfigOption("model", modelId);
       }
       throw err;
     }

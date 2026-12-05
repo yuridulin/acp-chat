@@ -1,8 +1,9 @@
-// Cursor-style message feed for the webview (ported from Pointer).
+// Cursor-style message feed for the webview.
 // Renders ChatItem protocol items into .chat-* DOM. No vscode imports.
 
 import type {
   ChatItem,
+  ChatStatus,
   ContextItem,
   Question,
   QuestionAnswer,
@@ -11,7 +12,12 @@ import type {
 } from "../src/webview/protocol";
 import type { PlanEntry, ToolKind, ToolStatus } from "../src/acp/types";
 import { icon, type IconName } from "./icons";
-import { hookLinks, renderMarkdown } from "./markdown";
+import { hookLinks, hydrateRich, prefetchRich, renderMarkdown } from "./markdown";
+
+export interface EmptyHeroInfo {
+  status: ChatStatus;
+  agentName?: string;
+}
 
 export interface UiActions {
   send(chatId: string, text: string, context: ContextItem[]): void;
@@ -21,13 +27,16 @@ export interface UiActions {
   selectTab(chatId: string): void;
   renameTab(chatId: string, title: string): void;
   answerQuestion(chatId: string, questionId: string, answer: QuestionAnswer): void;
+  setAgent(chatId: string, agentId: string): void;
   setModel(chatId: string, modelId: string): void;
   setConfig(chatId: string, configId: string, value: string): void;
   openFile(path: string, line?: number): void;
   openDiff(path: string, oldText: string, newText: string): void;
   openUrl(url: string): void;
+  openSettings(): void;
   removeContext(chatId: string, index: number): void;
   addContextRequest(kind: "file" | "folder" | "selection" | "problem"): void;
+  searchFiles(requestId: number, query: string): void;
   dropFiles(chatId: string, paths: string[]): void;
   addImage(chatId: string, data: string, mimeType: string, label: string): void;
   clearQueue(chatId: string): void;
@@ -36,6 +45,8 @@ export interface UiActions {
   copy(text: string): void;
 }
 
+type ToolItem = Extract<ChatItem, { kind: "tool" }>;
+
 interface OpenState {
   chatId: string;
   open: Set<string>;
@@ -43,14 +54,15 @@ interface OpenState {
 
 interface StreamState {
   timer: number;
-  token: number;
   text: string;
+  lastRender: number;
+  cost: number;
 }
 
 const actionsByContainer = new WeakMap<HTMLElement, UiActions>();
 const openStates = new WeakMap<HTMLElement, OpenState>();
 const streamStates = new WeakMap<HTMLElement, StreamState>();
-const thoughtTimers = new WeakMap<HTMLElement, number>();
+const thoughtStarts = new WeakMap<HTMLElement, number>();
 
 function element<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -87,138 +99,232 @@ function openState(container: HTMLElement): OpenState {
 
 // ------------------------------------------------------------- markdown glue
 
-function markdownNode(text: string): HTMLElement {
-  const node = element("div", "chat-md");
+function paintMarkdown(node: HTMLElement, text: string): void {
   try {
     node.innerHTML = renderMarkdown(text);
   } catch {
     node.textContent = text;
   }
+  hydrateRich(node);
+}
+
+function markdownNode(text: string): HTMLElement {
+  const node = element("div", "chat-md");
+  paintMarkdown(node, text);
   return node;
 }
 
+function renderStreamNow(node: HTMLElement, state: StreamState): void {
+  if (state.timer !== 0) {
+    window.clearTimeout(state.timer);
+    state.timer = 0;
+  }
+  if (!node.isConnected) return;
+  const started = performance.now();
+  paintMarkdown(node, state.text);
+  state.lastRender = performance.now();
+  state.cost = state.lastRender - started;
+}
+
+/** Throttled re-render; the interval adapts to render cost so long answers stay smooth. */
 function scheduleStreamRender(node: HTMLElement, text: string): void {
   let state = streamStates.get(node);
   if (state === undefined) {
-    state = { timer: 0, token: 0, text };
+    state = { timer: 0, text, lastRender: 0, cost: 0 };
     streamStates.set(node, state);
   }
   state.text = text;
+  prefetchRich(text);
   if (state.timer !== 0) return;
-  const token = ++state.token;
-  node.dataset.mdToken = String(token);
-  state.timer = window.requestAnimationFrame(() => {
-    state.timer = 0;
-    if (!node.isConnected) return;
-    if (state.token !== token || node.dataset.mdToken !== String(token)) return;
-    try {
-      node.innerHTML = renderMarkdown(state.text);
-    } catch {
-      node.textContent = state.text;
-    }
+  const interval = Math.min(250, Math.max(32, state.cost * 4));
+  const wait = Math.max(0, state.lastRender + interval - performance.now());
+  const current = state;
+  current.timer = window.setTimeout(() => {
+    current.timer = 0;
+    renderStreamNow(node, current);
+  }, wait);
+}
+
+function flushStream(node: HTMLElement): void {
+  const state = streamStates.get(node);
+  if (state !== undefined && state.timer !== 0) renderStreamNow(node, state);
+}
+
+// ------------------------------------------------------------- thoughts
+
+function thoughtDuration(details: HTMLElement): string {
+  const start = thoughtStarts.get(details);
+  if (start === undefined) return "";
+  const secs = Math.max(1, Math.round((Date.now() - start) / 1000));
+  return `${secs}с`;
+}
+
+function finishThought(thought: HTMLElement): void {
+  if (thought.dataset.streaming !== "true") return;
+  const body = thought.querySelector<HTMLElement>(".chat-md");
+  if (body) flushStream(body);
+  thought.dataset.streaming = "false";
+  const label = thought.querySelector<HTMLElement>(".thought-label");
+  const meta = thought.querySelector<HTMLElement>(".thought-time");
+  if (label) {
+    label.classList.remove("shimmer");
+    label.textContent = "Размышления";
+  }
+  if (meta) meta.textContent = thoughtDuration(thought);
+  thoughtStarts.delete(thought);
+}
+
+/** Ends every live "thinking…" indicator (next step started or the run finished). */
+export function settleStreaming(container: HTMLElement): void {
+  container.querySelectorAll<HTMLElement>('.chat-thought[data-streaming="true"]').forEach(finishThought);
+  container.querySelectorAll<HTMLElement>(".chat-md").forEach(flushStream);
+  settleExplore(container);
+}
+
+// ------------------------------------------------- explore groups (reads + searches)
+
+function isExploreItem(item: ChatItem): item is ToolItem {
+  return item.kind === "tool" && (item.toolKind === "read" || item.toolKind === "search");
+}
+
+function plural(n: number, one: string, few: string, many: string): string {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${n} ${one}`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} ${few}`;
+  return `${n} ${many}`;
+}
+
+function createExploreGroup(firstId: string, open: Set<string>, live: boolean): HTMLElement {
+  const groupId = "grp:" + firstId;
+  const group = element("div", "chat-explore");
+  group.dataset.group = groupId;
+  group.dataset.live = String(live);
+  group.dataset.open = String(open.has(groupId) || (live && !open.has("closed:" + groupId)));
+
+  const head = button("chat-explore-head");
+  head.append(span("chat-explore-verb"), span("chat-explore-sum"), icon("chevronRight", "chat-step-chevron"));
+  head.addEventListener("click", () => {
+    const next = group.dataset.open !== "true";
+    group.dataset.open = String(next);
+    head.setAttribute("aria-expanded", String(next));
+    open.delete(next ? "closed:" + groupId : groupId);
+    open.add(next ? groupId : "closed:" + groupId);
+  });
+  group.append(head, element("div", "chat-explore-body"));
+  return group;
+}
+
+function refreshExploreGroup(group: HTMLElement): void {
+  const body = group.querySelector<HTMLElement>(".chat-explore-body");
+  const steps = body ? Array.from(body.children) as HTMLElement[] : [];
+  group.dataset.count = String(steps.length);
+  const files = new Set<string>();
+  let unnamedReads = 0;
+  let searches = 0;
+  let running = false;
+  for (const step of steps) {
+    if (step.dataset.status === "running") running = true;
+    if (step.dataset.kind === "search") searches++;
+    else if (step.dataset.path) files.add(step.dataset.path);
+    else unnamedReads++;
+  }
+  const fileCount = files.size + unnamedReads;
+  const parts: string[] = [];
+  if (fileCount > 0) parts.push(plural(fileCount, "файл", "файла", "файлов"));
+  if (searches > 0) parts.push(plural(searches, "поиск", "поиска", "поисков"));
+  const verb = group.querySelector<HTMLElement>(".chat-explore-verb");
+  const sum = group.querySelector<HTMLElement>(".chat-explore-sum");
+  if (verb) {
+    verb.textContent = running ? "Изучаю" : "Изучено";
+    verb.classList.toggle("shimmer", running);
+  }
+  if (sum) sum.textContent = parts.join(", ");
+  group.querySelector(".chat-explore-head")?.setAttribute("aria-expanded", String(group.dataset.open === "true"));
+}
+
+/** Collapses live explore groups once the agent moves on (unless the user opened them). */
+function settleExplore(container: HTMLElement): void {
+  const open = openState(container).open;
+  container.querySelectorAll<HTMLElement>('.chat-explore[data-live="true"]').forEach((group) => {
+    group.dataset.live = "false";
+    if (!open.has(group.dataset.group ?? "")) group.dataset.open = "false";
+    refreshExploreGroup(group);
   });
 }
 
-const thoughtStarts = new WeakMap<HTMLElement, number>();
-
-function markThoughtStreaming(details: HTMLElement): void {
-  const summary = details.querySelector("summary");
-  const label = summary?.lastElementChild;
-  if (!(label instanceof HTMLElement)) return;
-  if (!thoughtStarts.has(details)) thoughtStarts.set(details, Date.now());
-  label.className = "shimmer";
-  label.textContent = "Размышляю…";
-  const pending = thoughtTimers.get(details);
-  if (pending !== undefined) window.clearTimeout(pending);
-  // A quiet gap means the thought stream ended; show how long it took.
-  const timer = window.setTimeout(() => {
-    thoughtTimers.delete(details);
-    if (!details.isConnected || label.className !== "shimmer") return;
-    const start = thoughtStarts.get(details);
-    const secs = start !== undefined ? Math.max(1, Math.round((Date.now() - start) / 1000)) : 0;
-    label.className = "thought-done";
-    label.textContent = secs > 0 ? `Размышлял: ${secs}с` : "Размышления";
-    thoughtStarts.delete(details);
-  }, 1400);
-  thoughtTimers.set(details, timer);
+/** Appends an explore step to the trailing group, or starts a new group. */
+function placeExploreStep(container: HTMLElement, step: HTMLElement, itemId: string, live: boolean): void {
+  const last = container.lastElementChild;
+  let group = last instanceof HTMLElement && last.classList.contains("chat-explore") ? last : null;
+  if (group === null) {
+    group = createExploreGroup(itemId, openState(container).open, live);
+    if (live) group.classList.add("chat-enter");
+    container.append(group);
+  } else if (live) {
+    step.classList.add("chat-enter");
+  }
+  group.querySelector(".chat-explore-body")?.append(step);
+  refreshExploreGroup(group);
 }
 
 // ------------------------------------------------------------- tool helpers
 
-interface ParsedToolInput {
-  command: string;
-  task: string;
-  pattern: string;
-  query: string;
-  path: string;
+type ToolArgs = Record<string, unknown>;
+
+function parseJsonObject(raw: string | undefined): ToolArgs | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed[0] !== "{") return null;
+  try {
+    const value = JSON.parse(trimmed) as unknown;
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as ToolArgs;
+  } catch {
+    // not JSON
+  }
+  return null;
 }
 
-function parseToolInput(rawInput: string | undefined): ParsedToolInput | null {
-  if (rawInput === undefined) return null;
-  const trimmed = rawInput.trim();
-  if (trimmed === "") return null;
-  let value: unknown;
-  try {
-    value = JSON.parse(trimmed) as unknown;
-  } catch {
-    return null;
+function argString(args: ToolArgs | null, ...keys: string[]): string {
+  if (args === null) return "";
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const text = (key: string): string => {
-    const candidate = record[key];
-    return typeof candidate === "string" ? candidate : "";
-  };
-  return {
-    command: text("command"),
-    task: text("task"),
-    pattern: text("pattern"),
-    query: text("query"),
-    path: text("path"),
-  };
+  return "";
+}
+
+function argNumber(args: ToolArgs | null, ...keys: string[]): number | undefined {
+  if (args === null) return undefined;
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return undefined;
 }
 
 function firstLine(value: string): string {
   return value.split(/\r?\n/)[0] ?? value;
 }
 
-function toolSummary(item: Extract<ChatItem, { kind: "tool" }>): string {
-  const args = parseToolInput(item.rawInput);
-  if (args !== null) {
-    if (args.command.trim() !== "") return firstLine(args.command.trim()).slice(0, 120);
-    if (args.task.trim() !== "") return firstLine(args.task.trim()).slice(0, 120);
-    if (args.pattern.trim() !== "") return args.pattern.trim().slice(0, 120);
-    if (args.query.trim() !== "") return args.query.trim().slice(0, 120);
-    if (args.path.trim() !== "") return args.path.trim();
-  }
-  const location = item.locations[0];
-  if (location !== undefined) {
-    return location.line !== undefined ? location.path + ":" + location.line : location.path;
-  }
-  return item.title;
+let workspaceRoots: string[] = [];
+
+export function setWorkspaceRoots(roots: string[] | undefined): void {
+  workspaceRoots = (roots ?? []).map((root) => root.toLowerCase());
 }
 
-function toolIcon(kind: ToolKind): IconName {
-  switch (kind) {
-    case "read":
-      return "file";
-    case "edit":
-      return "edit";
-    case "delete":
-      return "trash";
-    case "move":
-      return "openFile";
-    case "search":
-      return "search";
-    case "execute":
-      return "terminal";
-    case "think":
-      return "chat";
-    case "fetch":
-      return "code";
-    default:
-      return "ellipsis";
-  }
+/** File name plus a short directory hint: project-relative inside the workspace, last folders outside it. */
+function splitPath(value: string): { name: string; dir: string } {
+  let normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
+  const lower = normalized.toLowerCase();
+  const root = workspaceRoots.find((r) => lower.startsWith(r + "/"));
+  if (root !== undefined) normalized = normalized.slice(root.length + 1);
+  const idx = normalized.lastIndexOf("/");
+  if (idx === -1) return { name: normalized, dir: "" };
+  const parts = normalized.slice(0, idx).split("/").filter((p) => p !== "");
+  const keep = root !== undefined ? 3 : 2;
+  const dir = parts.length > keep ? "…/" + parts.slice(-keep).join("/") : parts.join("/");
+  return { name: normalized.slice(idx + 1), dir };
 }
 
 function toolVerb(kind: ToolKind, running: boolean): string {
@@ -240,12 +346,21 @@ function toolVerb(kind: ToolKind, running: boolean): string {
     case "fetch":
       return running ? "Загружаю" : "Загружено";
     default:
-      return running ? "Выполняю" : "Готово";
+      return running ? "Выполняю" : "Выполнено";
   }
 }
 
-function isCompactKind(kind: ToolKind): boolean {
-  return kind === "read" || kind === "search" || kind === "think" || kind === "fetch";
+function contextIcon(kind: ContextItem["kind"]): IconName {
+  switch (kind) {
+    case "folder":
+      return "folder";
+    case "selection":
+      return "code";
+    case "problem":
+      return "warning";
+    default:
+      return "file";
+  }
 }
 
 function isEditKind(kind: ToolKind): boolean {
@@ -258,39 +373,107 @@ function toolStatusValue(status: ToolStatus): "running" | "error" | "done" {
   return "running";
 }
 
-function toolIconNode(kind: ToolKind, compact: boolean): HTMLSpanElement {
-  return compact
-    ? icon("chevronRight", "chat-tool-chevron")
-    : icon(toolIcon(kind));
+/** Human-readable tool output: unwraps {"content": "..."}-style JSON envelopes. */
+function toolOutput(item: ToolItem): string {
+  const parts: string[] = [];
+  const raw = item.rawOutput ?? "";
+  if (raw.trim() !== "") parts.push(unwrapOutput(raw));
+  for (const content of item.content) {
+    if (content.type !== "text" || content.text === "") continue;
+    if (!parts.includes(content.text) && content.text !== raw) parts.push(content.text);
+  }
+  return parts.join("\n").trimEnd();
 }
 
-function fillToolState(host: HTMLElement, status: ToolStatus): void {
-  host.replaceChildren();
-  const value = toolStatusValue(status);
-  if (value === "running") {
-    host.append(span("chat-tool-dot"));
-    host.title = "выполняется";
-  } else if (value === "error") {
-    host.append(icon("warning"));
-    host.title = "ошибка";
-  } else {
-    host.append(icon("check"));
-    host.title = "готово";
+const OUTPUT_KEYS = ["content", "text", "output", "stdout", "result", "message", "error"];
+
+function unwrapOutput(raw: string): string {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw) as unknown;
+  } catch {
+    return raw;
   }
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.every((v) => typeof v === "string")) return value.join("\n");
+  if (typeof value === "object" && value !== null) {
+    const record = value as Record<string, unknown>;
+    const texts = OUTPUT_KEYS.map((key) => record[key]).filter(
+      (v): v is string => typeof v === "string" && v.trim() !== "",
+    );
+    const keys = Object.keys(record);
+    if (texts.length === 1 && keys.length <= 3) return texts[0];
+    if (texts.length > 0 && typeof record.stdout === "string") {
+      return [record.stdout, record.stderr].filter((v) => typeof v === "string" && v !== "").join("\n");
+    }
+  }
+  return raw;
+}
+
+/** Paths reported by a search: explicit locations first, else path-like output lines. */
+function searchResults(item: ToolItem): { path: string; line?: number }[] {
+  if (item.locations.length > 0) return item.locations;
+  const out: { path: string; line?: number }[] = [];
+  const collect = (value: unknown): void => {
+    if (out.length >= 200) return;
+    if (typeof value === "string") {
+      if (/^[\w.~:\\/-][^\n]*\.[\w]{1,8}(:\d+)?$/.test(value) && /[\\/]/.test(value)) {
+        const m = /^(.*?):(\d+)$/.exec(value);
+        out.push(m ? { path: m[1], line: Number(m[2]) } : { path: value });
+      }
+    } else if (Array.isArray(value)) {
+      for (const v of value) collect(v);
+    } else if (typeof value === "object" && value !== null) {
+      const record = value as Record<string, unknown>;
+      if (typeof record.path === "string") {
+        out.push({ path: record.path, line: typeof record.line === "number" ? record.line : undefined });
+        return;
+      }
+      for (const v of Object.values(record)) collect(v);
+    }
+  };
+  const raw = item.rawOutput ?? "";
+  try {
+    collect(JSON.parse(raw) as unknown);
+  } catch {
+    for (const line of raw.split(/\r?\n/)) collect(line.trim());
+  }
+  return out;
+}
+
+function searchCount(item: ToolItem, found: number): number | null {
+  if (found > 0) return found;
+  const output = parseJsonObject(item.rawOutput);
+  if (output !== null) {
+    for (const key of ["totalFiles", "totalMatches", "total", "count", "numFiles", "matches"]) {
+      const value = output[key];
+      if (typeof value === "number") return value;
+    }
+  }
+  return null;
 }
 
 // ------------------------------------------------------------------ items
 
-export function renderList(container: HTMLElement, items: ChatItem[], actions: UiActions): void {
+export function renderList(
+  container: HTMLElement,
+  items: ChatItem[],
+  actions: UiActions,
+  heroInfo?: EmptyHeroInfo,
+): void {
   actionsByContainer.set(container, actions);
   openState(container);
   container.replaceChildren();
 
   if (items.length === 0) {
-    container.append(emptyHero());
+    container.append(emptyHero(heroInfo));
   } else {
     const chatId = container.dataset.chatId ?? "";
-    for (const item of items) container.append(createItem(item, chatId, actions, container));
+    for (const item of items) {
+      const node = createItem(item, chatId, actions, container, false);
+      if (isExploreItem(item)) placeExploreStep(container, node, item.id, false);
+      else container.append(node);
+    }
   }
 
   hookLinks(container, actions);
@@ -300,7 +483,17 @@ export function appendItem(container: HTMLElement, item: ChatItem, actions: UiAc
   actionsByContainer.set(container, actions);
   container.querySelector(".chat-empty-hero")?.remove();
   const chatId = container.dataset.chatId ?? "";
-  container.append(createItem(item, chatId, actions, container));
+  const node = createItem(item, chatId, actions, container, true);
+  if (isExploreItem(item)) {
+    // Reads/searches end a thought but keep the current explore group open.
+    container.querySelectorAll<HTMLElement>('.chat-thought[data-streaming="true"]').forEach(finishThought);
+    placeExploreStep(container, node, item.id, true);
+  } else {
+    // A new step means any in-flight thought or exploration is over.
+    if (item.kind !== "thought") settleStreaming(container);
+    node.classList.add("chat-enter");
+    container.append(node);
+  }
   hookLinks(container, actions);
 }
 
@@ -312,15 +505,18 @@ export function updateItem(container: HTMLElement, item: ChatItem, appendText?: 
     return;
   }
 
-  if (
-    appendText !== undefined &&
-    appendText !== "" &&
-    (item.kind === "assistant" || item.kind === "thought")
-  ) {
+  if (appendText !== undefined && (item.kind === "assistant" || item.kind === "thought")) {
     const body = current.querySelector<HTMLElement>(".chat-md");
     if (body !== null) {
-      body.append(document.createTextNode(appendText));
-      if (item.kind === "thought") markThoughtStreaming(current);
+      if (item.kind === "thought" && current.dataset.streaming !== "true") {
+        current.dataset.streaming = "true";
+        if (!thoughtStarts.has(current)) thoughtStarts.set(current, Date.now());
+        const label = current.querySelector<HTMLElement>(".thought-label");
+        if (label) {
+          label.classList.add("shimmer");
+          label.textContent = "Размышляю…";
+        }
+      }
       scheduleStreamRender(body, item.text);
       return;
     }
@@ -329,31 +525,63 @@ export function updateItem(container: HTMLElement, item: ChatItem, appendText?: 
   const actions = actionsByContainer.get(container);
   if (actions === undefined) return;
   const chatId = container.dataset.chatId ?? "";
-  current.replaceWith(createItem(item, chatId, actions, container));
+  const next = createItem(item, chatId, actions, container, false);
+  current.replaceWith(next);
+  const group = next.closest<HTMLElement>(".chat-explore");
+  if (group !== null) refreshExploreGroup(group);
   hookLinks(container, actions);
 }
 
 export function removeItem(container: HTMLElement, id: string): void {
   openState(container).open.delete(id);
-  findItem(container, id)?.remove();
+  const node = findItem(container, id);
+  if (node === undefined) return;
+  const group = node.closest<HTMLElement>(".chat-explore");
+  node.remove();
+  if (group !== null) {
+    if (group.querySelector(".chat-explore-body")?.childElementCount === 0) group.remove();
+    else refreshExploreGroup(group);
+  }
 }
 
 function findItem(container: HTMLElement, id: string): HTMLElement | undefined {
-  for (const child of Array.from(container.children)) {
-    if (child instanceof HTMLElement && child.dataset.id === id) return child;
+  const children = container.children;
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i];
+    if (!(child instanceof HTMLElement)) continue;
+    if (child.dataset.id === id) return child;
+    if (child.classList.contains("chat-explore")) {
+      const nested = child.querySelector<HTMLElement>(`.chat-explore-body > [data-id="${CSS.escape(id)}"]`);
+      if (nested !== null) return nested;
+    }
   }
   return undefined;
 }
 
-function emptyHero(): HTMLElement {
+function emptyHero(info?: EmptyHeroInfo): HTMLElement {
   const box = element("div", "chat-empty-hero");
+  if (info?.status === "starting") {
+    const spin = element("span", "chat-spinner chat-spinner-lg");
+    const title = element("p", "chat-empty-title shimmer");
+    title.textContent = info.agentName ? `Подключение к ${info.agentName}…` : "Подключение к агенту…";
+    const sub = element("p", "chat-empty-sub");
+    sub.textContent = "Инициализация сессии и загрузка моделей";
+    box.append(spin, title, sub);
+    return box;
+  }
   box.append(icon("brand", "chat-empty-logo"));
   const title = element("p", "chat-empty-title");
   title.textContent = "Чем помочь?";
   const sub = element("p", "chat-empty-sub");
-  sub.textContent = "Опишите задачу ниже — новый чат создастся автоматически.";
+  sub.textContent = "Опишите задачу ниже или добавьте файл через @";
   box.append(title, sub);
   return box;
+}
+
+function shortContextName(label: string): string {
+  const normalized = label.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx === -1 ? label : normalized.slice(idx + 1) || label;
 }
 
 function createItem(
@@ -361,6 +589,7 @@ function createItem(
   chatId: string,
   actions: UiActions,
   container: HTMLElement,
+  live: boolean,
 ): HTMLElement {
   switch (item.kind) {
     case "user":
@@ -368,7 +597,7 @@ function createItem(
     case "assistant":
       return createAssistant(item, actions);
     case "thought":
-      return createThought(item);
+      return createThought(item, live);
     case "tool":
       return createTool(item, actions, openState(container).open);
     case "plan":
@@ -388,6 +617,39 @@ function createUser(
   turn.dataset.id = item.id;
 
   const bubble = element("div", "chat-human-bubble");
+
+  if (item.context.length > 0) {
+    const images = item.context.filter((c) => c.kind === "image" && c.data !== undefined);
+    const others = item.context.filter((c) => !(c.kind === "image" && c.data !== undefined));
+
+    if (images.length > 0) {
+      const thumbs = element("div", "chat-human-thumbs");
+      for (const img of images) {
+        const thumb = element("img", "chat-img-thumb");
+        thumb.src = "data:" + (img.mimeType ?? "image/png") + ";base64," + (img.data ?? "");
+        thumb.alt = img.label;
+        thumb.title = img.label;
+        thumbs.append(thumb);
+      }
+      bubble.append(thumbs);
+    }
+
+    if (others.length > 0) {
+      const chips = element("div", "chat-human-chips");
+      for (const ctx of others) {
+        const badge = element("span", "chat-badge" + (ctx.path ? " clickable" : ""));
+        badge.append(icon(contextIcon(ctx.kind), "chat-badge-icon"), span("chat-badge-label", shortContextName(ctx.label)));
+        badge.title = ctx.path ?? ctx.label;
+        if (ctx.path) {
+          badge.addEventListener("click", () => actions.openFile(ctx.path!, ctx.line));
+        }
+        chips.append(badge);
+      }
+      bubble.append(chips);
+    }
+  }
+
+  const row = element("div", "chat-human-row");
   const body = element("div", "chat-human-text");
   body.textContent = item.text;
 
@@ -397,17 +659,8 @@ function createUser(
   copy.append(icon("copy"));
   copy.addEventListener("click", () => actions.copy(item.text));
 
-  bubble.append(body, copy);
-
-  if (item.context.length > 0) {
-    const meta = element("div", "chat-human-meta");
-    for (const context of item.context) {
-      const badge = span("chat-badge", context.label);
-      if (context.path !== undefined) badge.title = context.path;
-      meta.append(badge);
-    }
-    turn.append(meta);
-  }
+  row.append(body, copy);
+  bubble.append(row);
   turn.append(bubble);
 
   return turn;
@@ -427,40 +680,60 @@ function createAssistant(
   copy.title = "Скопировать ответ";
   copy.setAttribute("aria-label", "Скопировать ответ");
   copy.append(icon("copy"));
-  // Copy reads the live markdown node so streamed text is included.
-  copy.addEventListener("click", () => actions.copy(body.textContent ?? ""));
+  copy.addEventListener("click", () => {
+    flushStream(body);
+    actions.copy(item.text);
+  });
   turnActions.append(copy);
   wrap.append(turnActions);
 
   return wrap;
 }
 
-function createThought(item: Extract<ChatItem, { kind: "thought" }>): HTMLElement {
-  const details = element("details", "chat-thought");
-  details.dataset.id = item.id;
+function createThought(item: Extract<ChatItem, { kind: "thought" }>, live: boolean): HTMLElement {
+  const wrap = element("div", "chat-thought");
+  wrap.dataset.id = item.id;
+  wrap.dataset.open = "false";
+  wrap.dataset.streaming = String(live);
+  if (live) thoughtStarts.set(wrap, Date.now());
 
-  const summary = element("summary");
-  summary.append(icon("chevronRight", "thought-chevron"), span("", "Размышления"));
-  details.append(summary, markdownNode(item.text));
-  return details;
+  const head = button("chat-thought-head");
+  head.setAttribute("aria-expanded", "false");
+  const label = span(live ? "thought-label shimmer" : "thought-label", live ? "Размышляю…" : "Размышления");
+  head.append(label, span("thought-time", ""), icon("chevronRight", "thought-chevron"));
+  head.addEventListener("click", () => {
+    const next = wrap.dataset.open !== "true";
+    wrap.dataset.open = String(next);
+    head.setAttribute("aria-expanded", String(next));
+  });
+
+  const body = markdownNode(item.text);
+  wrap.append(head, body);
+  return wrap;
 }
 
 function createNotice(item: Extract<ChatItem, { kind: "notice" }>): HTMLElement {
   const notice = element("div", "chat-notice");
   notice.dataset.id = item.id;
   notice.dataset.kind = item.level;
-  notice.append(icon(item.level === "error" ? "warning" : "chat"));
+  if (item.level === "error") notice.append(icon("warning"));
   const text = span("chat-notice-text", item.text);
   notice.append(text);
   return notice;
 }
 
 function createPlan(item: Extract<ChatItem, { kind: "plan" }>): HTMLElement {
-  const card = element("div", "chat-tool chat-plan");
+  const card = element("div", "chat-plan-card");
   card.dataset.id = item.id;
 
+  const doneCount = item.entries.filter((e) => e.status === "completed").length;
+
   const head = element("div", "chat-plan-head");
-  head.append(icon("plan"), span("chat-plan-title", "План"));
+  head.append(
+    icon("plan", "chat-plan-icon"),
+    span("chat-plan-title", "План"),
+    span("chat-plan-count", `${doneCount}/${item.entries.length}`),
+  );
 
   const list = element("ul", "plan-list");
   for (const entry of item.entries) list.append(createPlanEntry(entry));
@@ -471,161 +744,519 @@ function createPlan(item: Extract<ChatItem, { kind: "plan" }>): HTMLElement {
 
 function createPlanEntry(entry: PlanEntry): HTMLElement {
   const row = element("li", "plan-entry " + entry.status);
-  row.append(icon(entry.status === "completed" ? "check" : "todo", "plan-icon"));
-  const text = span("plan-text", entry.content);
-  row.append(text);
+  const iconName: IconName =
+    entry.status === "completed"
+      ? "checkCircle"
+      : entry.status === "in_progress"
+        ? "circleProgress"
+        : "circle";
+  row.append(icon(iconName, "plan-icon"));
+  row.append(span("plan-text", entry.content));
   return row;
 }
 
 // ------------------------------------------------------------------- tools
 
-function createTool(
-  item: Extract<ChatItem, { kind: "tool" }>,
-  actions: UiActions,
+function createTool(item: ToolItem, actions: UiActions, open: Set<string>): HTMLElement {
+  if (item.toolKind === "execute") return createShellTool(item, open);
+  if (isEditKind(item.toolKind)) return createEditTool(item, actions, open);
+  if (item.toolKind === "read") return createReadTool(item, actions);
+  if (item.toolKind === "search") return createSearchTool(item, actions, open);
+  return createStepTool(item, actions, open);
+}
+
+function stepShell(item: ToolItem): { wrap: HTMLElement; row: HTMLElement; status: "running" | "error" | "done" } {
+  const status = toolStatusValue(item.status);
+  const wrap = element("div", "chat-step");
+  wrap.dataset.id = item.id;
+  wrap.dataset.kind = item.toolKind;
+  wrap.dataset.status = status;
+  const row = element("div", "chat-step-row");
+  wrap.append(row);
+  return { wrap, row, status };
+}
+
+function errorMark(item: ToolItem): HTMLElement {
+  const err = icon("warning", "chat-step-err");
+  const out = toolOutput(item);
+  err.title = out !== "" ? firstLine(out).slice(0, 300) : "Ошибка";
+  return err;
+}
+
+/** Makes a step row expandable; the body is built lazily on first open. */
+function makeExpandable(
+  wrap: HTMLElement,
+  head: HTMLButtonElement,
+  id: string,
   open: Set<string>,
-): HTMLElement {
-  const compact = isCompactKind(item.toolKind);
-  const edit = isEditKind(item.toolKind);
-  const shell = item.toolKind === "execute";
+  build: () => HTMLElement,
+): void {
+  head.classList.add("expandable");
+  head.append(icon("chevronRight", "chat-step-chevron"));
+  let body: HTMLElement | null = null;
+  const apply = (next: boolean): void => {
+    wrap.dataset.open = String(next);
+    head.setAttribute("aria-expanded", String(next));
+    if (next && body === null) {
+      body = build();
+      wrap.append(body);
+    }
+    if (body !== null) body.hidden = !next;
+  };
+  apply(open.has(id));
+  head.addEventListener("click", () => {
+    const next = wrap.dataset.open !== "true";
+    if (next) open.add(id);
+    else open.delete(id);
+    apply(next);
+  });
+}
 
-  const classes = ["chat-tool"];
-  if (compact) classes.push("chat-tool-compact");
-  else if (edit) classes.push("chat-tool-edit");
-  else if (shell) classes.push("chat-tool-shell");
-  const card = element("div", classes.join(" "));
-  card.dataset.id = item.id;
-  card.dataset.status = toolStatusValue(item.status);
+/** Read: a single quiet line pointing at the file. Click opens it; nothing expands. */
+function createReadTool(item: ToolItem, actions: UiActions): HTMLElement {
+  const { wrap, row, status } = stepShell(item);
+  const running = status === "running";
+  const args = parseJsonObject(item.rawInput);
+  const location = item.locations[0];
+  const target = location?.path ?? argString(args, "path", "file_path", "filePath", "file", "target_file");
+  const offset = argNumber(args, "offset", "start_line", "startLine", "line");
+  const limit = argNumber(args, "limit", "lines");
+  const line = location?.line ?? offset;
 
+  const head = button("chat-step-head");
+  const verb = span("chat-step-verb", toolVerb("read", running));
+  if (running) verb.classList.add("shimmer");
+  head.append(verb);
+
+  if (target !== "") {
+    wrap.dataset.path = target.replace(/\\/g, "/");
+    const { name, dir } = splitPath(target);
+    const file = span("chat-file-ref");
+    file.append(icon("file", "chat-file-icon"), span("chat-file-name", name));
+    if (offset !== undefined && limit !== undefined) file.append(span("chat-file-range", `L${offset}–${offset + limit}`));
+    else if (line !== undefined) file.append(span("chat-file-range", `L${line}`));
+    if (dir !== "") file.append(span("chat-file-dir", dir));
+    head.append(file);
+    head.title = target;
+    head.classList.add("linky");
+    head.addEventListener("click", () => actions.openFile(target, line));
+  } else {
+    head.append(span("chat-step-detail", item.title));
+  }
+  row.append(head);
+  if (status === "error") row.append(errorMark(item));
+  return wrap;
+}
+
+function createSearchTool(item: ToolItem, actions: UiActions, open: Set<string>): HTMLElement {
+  const { wrap, row, status } = stepShell(item);
+  const running = status === "running";
+  const args = parseJsonObject(item.rawInput);
+  const query = argString(args, "pattern", "query", "regex", "glob", "glob_pattern", "search", "q") || item.title;
+  const scope = argString(args, "path", "target_directory", "directory", "dir", "cwd");
+
+  const head = button("chat-step-head");
+  const verb = span("chat-step-verb", toolVerb("search", running));
+  if (running) verb.classList.add("shimmer");
+  head.append(verb, span("chat-step-query", firstLine(query).slice(0, 140)));
+  if (scope !== "") head.append(span("chat-step-detail", "в " + splitPath(scope).name));
+
+  const results = running ? [] : searchResults(item);
+  const count = running ? null : searchCount(item, results.length);
+  if (count !== null) {
+    head.append(span("chat-step-count", count === 0 ? "ничего" : plural(count, "результат", "результата", "результатов")));
+  }
+  row.append(head);
+  if (status === "error") row.append(errorMark(item));
+
+  const output = toolOutput(item);
+  if (!running && (results.length > 0 || (count === null && output !== ""))) {
+    makeExpandable(wrap, head, item.id, open, () => {
+      const body = element("div", "chat-step-body");
+      if (results.length > 0) body.append(fileList(results, actions));
+      else body.append(outputBlock(output));
+      return body;
+    });
+  }
+  return wrap;
+}
+
+function fileList(files: { path: string; line?: number }[], actions: UiActions): HTMLElement {
+  const list = element("div", "chat-file-list");
+  const shown = files.slice(0, 60);
+  for (const file of shown) {
+    const { name, dir } = splitPath(file.path);
+    const rowBtn = button("chat-file-row");
+    rowBtn.title = file.path;
+    rowBtn.append(icon("file", "chat-file-icon"), span("chat-file-name", name));
+    if (file.line !== undefined) rowBtn.append(span("chat-file-range", `L${file.line}`));
+    if (dir !== "") rowBtn.append(span("chat-file-dir", dir));
+    rowBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      actions.openFile(file.path, file.line);
+    });
+    list.append(rowBtn);
+  }
+  if (files.length > shown.length) {
+    list.append(span("chat-file-more", `… и ещё ${files.length - shown.length}`));
+  }
+  return list;
+}
+
+/** Generic tool (MCP, fetch, think, other): one line, details as a key/value sheet. */
+function createStepTool(item: ToolItem, actions: UiActions, open: Set<string>): HTMLElement {
+  const { wrap, row, status } = stepShell(item);
+  const running = status === "running";
+  const args = parseJsonObject(item.rawInput);
+  const verbText = item.toolKind === "other" ? item.title : toolVerb(item.toolKind, running);
+  const summary =
+    argString(args, "url", "task", "description", "prompt", "query", "command", "path", "name") ||
+    (item.toolKind === "other" ? "" : item.title);
+
+  const head = button("chat-step-head");
+  const verb = span("chat-step-verb", verbText);
+  if (running) verb.classList.add("shimmer");
+  head.append(verb);
+  if (summary !== "" && summary !== verbText) head.append(span("chat-step-detail", firstLine(summary).slice(0, 160)));
+  row.append(head);
+  if (status === "error") row.append(errorMark(item));
+
+  const output = toolOutput(item);
+  const hasArgs = (item.rawInput ?? "").trim() !== "" && item.rawInput?.trim() !== "{}";
+  const diffs = item.content.filter((c): c is Extract<ToolContent, { type: "diff" }> => c.type === "diff");
+  if (hasArgs || output !== "" || diffs.length > 0 || item.locations.length > 0) {
+    makeExpandable(wrap, head, item.id, open, () => {
+      const body = element("div", "chat-step-body");
+      if (hasArgs) body.append(argsSheet(item.rawInput ?? ""));
+      for (const diff of diffs) body.append(diffView(diff, actions, true));
+      if (item.locations.length > 0) body.append(fileList(item.locations, actions));
+      if (output !== "") body.append(outputBlock(output, hasArgs ? "Результат" : undefined));
+      return body;
+    });
+  }
+  return wrap;
+}
+
+function argsSheet(raw: string): HTMLElement {
+  const args = parseJsonObject(raw);
+  if (args === null) return outputBlock(raw, "Параметры");
+  const sheet = element("div", "chat-kv");
+  for (const [key, value] of Object.entries(args)) {
+    const keyEl = span("chat-kv-key", key);
+    let valueEl: HTMLElement;
+    if (typeof value === "string") {
+      valueEl = element(value.includes("\n") || value.length > 160 ? "pre" : "span", "chat-kv-val");
+      valueEl.textContent = value;
+    } else if (typeof value === "number" || typeof value === "boolean" || value === null) {
+      valueEl = span("chat-kv-val chat-kv-lit", String(value));
+    } else {
+      valueEl = element("pre", "chat-kv-val chat-kv-json");
+      valueEl.innerHTML = highlightJson(JSON.stringify(value));
+    }
+    sheet.append(keyEl, valueEl);
+  }
+  return sheet;
+}
+
+function outputBlock(text: string, label?: string): HTMLElement {
+  const box = element("div", "chat-out");
+  if (label !== undefined) box.append(span("chat-out-label", label));
+  const pre = element("pre", "chat-out-text");
+  const trimmed = text.length > 20000 ? text.slice(0, 20000) + "\n…" : text;
+  if (/^\s*[[{]/.test(trimmed)) pre.innerHTML = highlightJson(trimmed);
+  else pre.textContent = trimmed;
+  box.append(pre);
+  return box;
+}
+
+/** Terminal card: command line + live output preview. */
+function createShellTool(item: ToolItem, open: Set<string>): HTMLElement {
+  const status = toolStatusValue(item.status);
+  const running = status === "running";
   const isOpen = open.has(item.id);
+  const args = parseJsonObject(item.rawInput);
+  const cmd = argString(args, "command", "cmd", "script");
+  const outText = toolOutput(item);
+
+  const card = element("div", "chat-card chat-shell-card");
+  card.dataset.id = item.id;
+  card.dataset.status = status;
   card.dataset.open = String(isOpen);
 
-  const headRow = element("div", "chat-tool-head-row");
-  const head = element("button", "chat-tool-head");
-  head.type = "button";
+  const head = button("chat-card-head");
   head.setAttribute("aria-expanded", String(isOpen));
+  head.append(icon("terminal", "chat-card-icon"));
 
-  const running = toolStatusValue(item.status) === "running";
-  head.append(toolIconNode(item.toolKind, compact));
-
-  const name = span("chat-tool-name", item.toolKind === "other" ? item.title : toolVerb(item.toolKind, running));
-  if (running) name.classList.add("shimmer");
-  const summary = span("chat-tool-summary", toolSummary(item));
-  head.append(name, summary);
-
-  const openBtn = button("icon-btn chat-tool-open");
-  openBtn.title = "Открыть файл в редакторе";
-  openBtn.setAttribute("aria-label", "Открыть файл");
-  openBtn.append(icon("openFile"));
-  const location = item.locations[0];
-  openBtn.hidden = location === undefined;
-  openBtn.addEventListener("click", (event) => {
-    event.stopPropagation();
-    if (location !== undefined) actions.openFile(location.path, location.line);
-  });
-
-  const stateHost = span("chat-tool-state");
-  fillToolState(stateHost, item.status);
-
-  headRow.append(head, openBtn, stateHost);
-
-  const body = element("div", "chat-tool-body");
-  body.hidden = !isOpen;
-
-  for (const content of item.content) {
-    if (content.type === "diff") body.append(createDiffBlock(content, actions));
+  if (cmd !== "") {
+    const line = span("chat-shell-cmd");
+    line.append(span("chat-shell-prompt", "$"), span("chat-shell-text", firstLine(cmd)));
+    if (cmd.includes("\n")) line.append(span("chat-shell-more", "…"));
+    line.title = cmd;
+    head.append(line);
+  } else {
+    head.append(span("chat-card-title", item.title || toolVerb("execute", running)));
   }
 
-  for (const entry of item.locations) body.append(createLocationRow(entry, actions));
+  const state = element("span", "chat-card-state");
+  if (running) state.append(element("span", "chat-spinner"));
+  else if (status === "error") state.append(icon("warning", "chat-card-err"));
+  head.append(state);
+  card.append(head);
 
-  const args = element("pre", "chat-tool-args");
-  const argsText = item.rawInput ?? "";
-  args.innerHTML = highlightJson(argsText);
-  args.hidden = argsText === "";
+  const preview = element("pre", "chat-shell-out");
+  preview.textContent = outText;
+  preview.hidden = outText === "";
+  if (isOpen) preview.classList.add("expanded");
+  card.append(preview);
+  if (!isOpen && running) {
+    requestAnimationFrame(() => {
+      preview.scrollTop = preview.scrollHeight;
+    });
+  }
 
-  const out = element("pre", "chat-tool-out");
-  const outText = toolOutput(item);
-  out.innerHTML = highlightJson(outText);
-  out.hidden = outText === "";
+  if (outText !== "") {
+    head.addEventListener("click", () => {
+      const next = card.dataset.open !== "true";
+      card.dataset.open = String(next);
+      head.setAttribute("aria-expanded", String(next));
+      preview.classList.toggle("expanded", next);
+      if (next) open.add(item.id);
+      else open.delete(item.id);
+    });
+  } else {
+    head.classList.add("static");
+  }
 
-  body.append(args, out);
-
-  head.addEventListener("click", () => {
-    const next = card.dataset.open !== "true";
-    card.dataset.open = String(next);
-    head.setAttribute("aria-expanded", String(next));
-    body.hidden = !next;
-    if (next) open.add(item.id);
-    else open.delete(item.id);
-  });
-
-  card.append(headRow, body);
   return card;
 }
 
-function toolOutput(item: Extract<ChatItem, { kind: "tool" }>): string {
-  const parts: string[] = [];
-  if (item.rawOutput !== undefined && item.rawOutput !== "") parts.push(item.rawOutput);
-  for (const content of item.content) {
-    if (content.type !== "text") continue;
-    if (content.text === "") continue;
-    if (!parts.includes(content.text)) parts.push(content.text);
+/** Edit/diff card: filename + +N -M + compact hunks. */
+function createEditTool(item: ToolItem, actions: UiActions, open: Set<string>): HTMLElement {
+  const status = toolStatusValue(item.status);
+  const running = status === "running";
+  const diffs = item.content.filter((c): c is Extract<ToolContent, { type: "diff" }> => c.type === "diff");
+  const firstDiff = diffs[0];
+  const location = item.locations[0];
+  const args = parseJsonObject(item.rawInput);
+  const targetPath = firstDiff?.path ?? location?.path ?? argString(args, "path", "file_path", "filePath", "target_file");
+  const { name, dir } = splitPath(targetPath);
+
+  let added = 0;
+  let removed = 0;
+  const computed = diffs.map((d) => {
+    const rows = diffLines(d.oldText, d.newText);
+    for (const r of rows) {
+      if (r.type === "add") added++;
+      else if (r.type === "del") removed++;
+    }
+    return { diff: d, rows };
+  });
+
+  const hasDiff = computed.length > 0;
+  const isOpen = hasDiff && !open.has("collapsed:" + item.id);
+
+  const card = element("div", "chat-card chat-edit-card");
+  card.dataset.id = item.id;
+  card.dataset.status = status;
+  card.dataset.open = String(isOpen);
+
+  const headRow = element("div", "chat-card-head-row");
+  const head = button("chat-card-head");
+  head.setAttribute("aria-expanded", String(isOpen));
+  head.append(icon(item.toolKind === "delete" ? "trash" : "fileCode", "chat-card-icon"));
+
+  const verbEl = span("chat-edit-verb", toolVerb(item.toolKind, running));
+  if (running) verbEl.classList.add("shimmer");
+  head.append(verbEl);
+  if (targetPath !== "") {
+    const fileEl = span("chat-card-title", name);
+    fileEl.title = targetPath;
+    head.append(fileEl);
+    if (dir !== "") head.append(span("chat-card-sub", dir));
+  } else {
+    head.append(span("chat-card-title", item.title));
   }
-  return parts.join("\n");
+
+  if (added > 0 || removed > 0) {
+    const stats = element("span", "diff-stats");
+    if (added > 0) stats.append(span("diff-stat-add", `+${added}`));
+    if (removed > 0) stats.append(span("diff-stat-del", `-${removed}`));
+    head.append(stats);
+  }
+  headRow.append(head);
+
+  if (firstDiff !== undefined) {
+    const openDiffBtn = button("chat-card-action", "Diff");
+    openDiffBtn.title = "Открыть diff в редакторе";
+    openDiffBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      actions.openDiff(firstDiff.path, firstDiff.oldText, firstDiff.newText);
+    });
+    headRow.append(openDiffBtn);
+  }
+  if (targetPath !== "") {
+    const openFileBtn = button("icon-btn chat-card-open");
+    openFileBtn.title = "Открыть файл";
+    openFileBtn.append(icon("openFile"));
+    openFileBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      actions.openFile(targetPath, location?.line);
+    });
+    headRow.append(openFileBtn);
+  }
+  if (status === "error") headRow.append(errorMark(item));
+  card.append(headRow);
+
+  if (hasDiff) {
+    const body = element("div", "chat-card-body");
+    body.hidden = !isOpen;
+    for (const { diff, rows } of computed) {
+      if (computed.length > 1) {
+        const subHead = element("div", "diff-subhead");
+        subHead.append(span("diff-path", splitPath(diff.path).name));
+        body.append(subHead);
+      }
+      body.append(diffRows(rows));
+    }
+    card.append(body);
+    head.addEventListener("click", () => {
+      const next = card.dataset.open !== "true";
+      card.dataset.open = String(next);
+      head.setAttribute("aria-expanded", String(next));
+      body.hidden = !next;
+      if (next) open.delete("collapsed:" + item.id);
+      else open.add("collapsed:" + item.id);
+    });
+  } else {
+    const output = toolOutput(item);
+    if (output !== "" && status === "error") {
+      const body = element("div", "chat-card-body");
+      body.append(outputBlock(output));
+      card.append(body);
+    }
+    if (targetPath !== "") head.addEventListener("click", () => actions.openFile(targetPath, location?.line));
+    else head.classList.add("static");
+  }
+
+  return card;
 }
 
-function createDiffBlock(
+function diffView(
   content: Extract<ToolContent, { type: "diff" }>,
   actions: UiActions,
+  withHead: boolean,
 ): HTMLElement {
   const block = element("div", "diff-block");
-  const head = element("div", "diff-head");
-  head.append(span("diff-path", content.path));
-  const open = button("btn btn-sm", "Открыть diff");
-  open.addEventListener("click", (event) => {
-    event.stopPropagation();
-    actions.openDiff(content.path, content.oldText, content.newText);
-  });
-  head.append(open);
-  const rows = element("div", "diff-rows");
-  for (const row of diffLines(content.oldText, content.newText)) {
-    const line = element("div", "diff-line " + row.type);
-    line.append(span("diff-sign", row.type === "add" ? "+" : row.type === "del" ? "-" : " "));
-    line.append(span("diff-text", row.text));
-    rows.append(line);
+  if (withHead) {
+    const head = element("div", "diff-head");
+    head.append(span("diff-path", content.path));
+    const openBtn = button("chat-card-action", "Diff");
+    openBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      actions.openDiff(content.path, content.oldText, content.newText);
+    });
+    head.append(openBtn);
+    block.append(head);
   }
-  block.append(head, rows);
+  block.append(diffRows(diffLines(content.oldText, content.newText)));
   return block;
 }
 
-interface DiffRow { type: "ctx" | "del" | "add"; text: string }
+interface DiffRow { type: "ctx" | "del" | "add"; text: string; line: number }
+
+const DIFF_CONTEXT = 3;
+const DIFF_MAX_ROWS = 400;
+
+function diffRows(rows: DiffRow[]): HTMLElement {
+  const host = element("div", "diff-rows");
+  const keep = new Array<boolean>(rows.length).fill(false);
+  rows.forEach((row, index) => {
+    if (row.type === "ctx") return;
+    for (let k = Math.max(0, index - DIFF_CONTEXT); k <= Math.min(rows.length - 1, index + DIFF_CONTEXT); k++) {
+      keep[k] = true;
+    }
+  });
+  let rendered = 0;
+  let skipped = 0;
+  const flushGap = (): void => {
+    if (skipped === 0) return;
+    host.append(span("diff-gap", `⋯ ${skipped} ${skipped === 1 ? "строка" : "строк"} без изменений`));
+    skipped = 0;
+  };
+  for (let i = 0; i < rows.length; i++) {
+    if (!keep[i]) {
+      skipped++;
+      continue;
+    }
+    if (rendered >= DIFF_MAX_ROWS) {
+      flushGap();
+      host.append(span("diff-gap", `… ещё ${rows.length - i} строк — откройте Diff`));
+      return host;
+    }
+    flushGap();
+    const row = rows[i];
+    const line = element("div", "diff-line " + row.type);
+    line.append(
+      span("diff-num", String(row.line)),
+      span("diff-sign", row.type === "add" ? "+" : row.type === "del" ? "−" : " "),
+      span("diff-text", row.text === "" ? " " : row.text),
+    );
+    host.append(line);
+    rendered++;
+  }
+  if (skipped > 0 && rendered > 0) flushGap();
+  return host;
+}
 
 function diffLines(oldText: string, newText: string): DiffRow[] {
-  const a = oldText.split("\n");
-  const b = newText.split("\n");
-  const n = a.length;
-  const m = b.length;
+  const a = oldText === "" ? [] : oldText.split("\n");
+  const b = newText === "" ? [] : newText.split("\n");
+  // Trim the shared prefix/suffix first so a one-line edit in a big file stays cheap.
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+
   const out: DiffRow[] = [];
-  // Guard against quadratic blowup on huge files: fall back to replace-all.
-  if (n * m > 250_000) {
-    for (const t of a) out.push({ type: "del", text: t });
-    for (const t of b) out.push({ type: "add", text: t });
-    return out;
-  }
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  for (let k = 0; k < start; k++) out.push({ type: "ctx", text: a[k], line: k + 1 });
+
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  const n = midA.length;
+  const m = midB.length;
+  let oldLine = start + 1;
+  let newLine = start + 1;
+  if (n * m > 400_000) {
+    for (const t of midA) out.push({ type: "del", text: t, line: oldLine++ });
+    for (const t of midB) out.push({ type: "add", text: t, line: newLine++ });
+  } else {
+    const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
     }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midA[i] === midB[j]) {
+        out.push({ type: "ctx", text: midA[i], line: newLine });
+        i++; j++; oldLine++; newLine++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        out.push({ type: "del", text: midA[i++], line: oldLine++ });
+      } else {
+        out.push({ type: "add", text: midB[j++], line: newLine++ });
+      }
+    }
+    while (i < n) out.push({ type: "del", text: midA[i++], line: oldLine++ });
+    while (j < m) out.push({ type: "add", text: midB[j++], line: newLine++ });
   }
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) { out.push({ type: "ctx", text: a[i] }); i++; j++; }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) { out.push({ type: "del", text: a[i] }); i++; }
-    else { out.push({ type: "add", text: b[j] }); j++; }
-  }
-  while (i < n) out.push({ type: "del", text: a[i++] });
-  while (j < m) out.push({ type: "add", text: b[j++] });
+
+  for (let k = endB; k < b.length; k++) out.push({ type: "ctx", text: b[k], line: k + 1 });
   return out;
 }
 
@@ -635,7 +1266,6 @@ function escapeHtml(value: string): string {
   ));
 }
 
-// Pretty-print + syntax-color JSON; non-JSON falls back to escaped plain text.
 function highlightJson(raw: string): string {
   if (raw.trim() === "") return "";
   let text = raw;
@@ -660,21 +1290,6 @@ function highlightJson(raw: string): string {
   }
   html += escapeHtml(text.slice(last));
   return html;
-}
-
-function createLocationRow(
-  location: { path: string; line?: number },
-  actions: UiActions,
-): HTMLButtonElement {
-  const row = button("file-link");
-  row.title = "Открыть файл";
-  row.textContent =
-    location.line !== undefined ? location.path + ":" + location.line : location.path;
-  row.addEventListener("click", (event) => {
-    event.stopPropagation();
-    actions.openFile(location.path, location.line);
-  });
-  return row;
 }
 
 // ---------------------------------------------------------------- questions
@@ -709,20 +1324,20 @@ function createQuestion(
   }
 
   const row = element("div", "question-actions");
+  const secondary = button("btn btn-sm", question.source === "plan" ? "Отклонить план" : "Отклонить");
+  secondary.addEventListener("click", () => {
+    finishQuestion(card, head, actions, chatId, question, { action: "decline" });
+  });
+
   const primary = button(
-    "btn btn-primary",
+    "btn btn-sm btn-primary",
     question.source === "plan" ? "Принять" : "Отправить",
   );
   primary.addEventListener("click", () => {
     finishQuestion(card, head, actions, chatId, question, buildAnswer(card, question));
   });
 
-  const secondary = button("btn", question.source === "plan" ? "Отклонить план" : "Отклонить");
-  secondary.addEventListener("click", () => {
-    finishQuestion(card, head, actions, chatId, question, { action: "decline" });
-  });
-
-  row.append(primary, secondary);
+  row.append(secondary, primary);
   card.append(row);
   return card;
 }

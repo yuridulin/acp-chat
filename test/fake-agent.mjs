@@ -86,6 +86,12 @@ async function handlePrompt(msg) {
     return;
   }
 
+  if (text === "stress") {
+    await stressRun(sessionId);
+    respond(id, { stopReason: "end_turn" });
+    return;
+  }
+
   if (text === "cancel") {
     update(sessionId, {
       sessionUpdate: "agent_message_chunk",
@@ -154,6 +160,45 @@ async function handlePrompt(msg) {
   respond(id, { stopReason: "end_turn" });
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function streamChunks(sessionId, kind, text, size, delay) {
+  for (let i = 0; i < text.length; i += size) {
+    update(sessionId, { sessionUpdate: kind, content: { type: "text", text: text.slice(i, i + size) } });
+    if (delay) await sleep(delay);
+  }
+}
+
+// Manual UI stress run: configure this script as an agent and send "stress".
+async function stressRun(sessionId) {
+  await streamChunks(sessionId, "agent_thought_chunk", "Читаю спецификацию, потом смотрю структуру и тесты. ".repeat(6), 3, 2);
+  const cwd = process.cwd().replace(/\\/g, "/");
+  for (const [i, file] of ["README.md", "package.json", "src/extension.ts", "web/chat.ts"].entries()) {
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: "r" + i, title: "Read " + file, kind: "read", status: "in_progress", locations: [{ path: cwd + "/" + file }], rawInput: { path: file } });
+    await sleep(30);
+    update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "r" + i, status: "completed", rawOutput: { content: "x".repeat(4000) } });
+  }
+  update(sessionId, { sessionUpdate: "tool_call", toolCallId: "s1", title: "Grep", kind: "search", status: "in_progress", rawInput: { pattern: "renderMarkdown", path: cwd } });
+  await sleep(40);
+  update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "s1", status: "completed", rawOutput: { files: [cwd + "/web/chat.ts", cwd + "/web/markdown.ts"] } });
+  update(sessionId, { sessionUpdate: "tool_call", toolCallId: "x1", title: "Terminal", kind: "execute", status: "in_progress", rawInput: { command: "npm test" } });
+  let out = "";
+  for (let i = 0; i < 40; i++) {
+    out += `ok ${i} - case ${i}\n`;
+    update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "x1", rawOutput: out });
+    await sleep(10);
+  }
+  update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "x1", status: "completed", rawOutput: out });
+  const body = Array.from({ length: 200 }, (_, i) => `const v${i} = ${i};`).join("\n");
+  update(sessionId, { sessionUpdate: "tool_call", toolCallId: "e1", title: "Edit", kind: "edit", status: "completed", content: [{ type: "diff", path: cwd + "/stress.ts", oldText: body, newText: body.replace("const v100 = 100;", "const v100 = compute(100);") }] });
+  await streamChunks(sessionId, "agent_thought_chunk", "Пишу итог.", 2, 5);
+  const answer =
+    "## Итог\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<kbd>Ctrl</kbd>+<kbd>C</kbd>\n\n" +
+    "```mermaid\nflowchart LR\n  A --> B --> C\n```\n\n```html\n<b>preview</b>\n```\n\n" +
+    Array.from({ length: 60 }, (_, i) => `- пункт ${i} с \`кодом\` и **жирным**`).join("\n");
+  await streamChunks(sessionId, "agent_message_chunk", answer, 2, 1);
+}
+
 async function handleRequest(msg) {
   const method = msg.method;
   const params = msg.params || {};
@@ -188,7 +233,7 @@ async function handleRequest(msg) {
       });
       return;
     case "session/load":
-      respond(msg.id, {});
+      // Per spec the history replay streams before the load response.
       update(sessionId, {
         sessionUpdate: "user_message_chunk",
         content: { type: "text", text: "replayed user" },
@@ -197,6 +242,7 @@ async function handleRequest(msg) {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "replayed" },
       });
+      respond(msg.id, {});
       return;
     case "session/set_config_option":
     case "session/set_model":

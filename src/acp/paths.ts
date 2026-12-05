@@ -59,6 +59,21 @@ export function mapLocalToAgent(p: string, map: PathMapEntry[]): string {
   return applyMap(p, map, false);
 }
 
+/** Rewrites agent-side path prefixes found anywhere in free text or serialized JSON. */
+export function mapAgentPathsInText(text: string, map: PathMapEntry[]): string {
+  const entries = map
+    .map((entry) => ({ from: normalizePath(entry.from), to: normalizePath(entry.to) }))
+    .filter((entry) => entry.from !== "" && entry.from !== "/" && entry.from !== entry.to)
+    .sort((a, b) => b.from.length - a.from.length);
+  let out = text;
+  for (const { from, to } of entries) {
+    const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(^|[\\s"'(\\[=,])${escaped}(?=[/"'\\s)\\],:]|$)`, "gm");
+    out = out.replace(re, (_match, prefix: string) => prefix + to);
+  }
+  return out;
+}
+
 export function isInsideWorkspace(p: string, workspaceFolders: string[]): boolean {
   const target = normalizePath(p);
   return workspaceFolders.some((folder) => {

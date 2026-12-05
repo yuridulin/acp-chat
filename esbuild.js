@@ -36,6 +36,11 @@ async function main() {
     format: "iife",
     define: { "process.env.NODE_ENV": '"production"' },
   });
+  fs.mkdirSync(path.join(__dirname, "dist"), { recursive: true });
+  fs.copyFileSync(
+    path.join(__dirname, "node_modules", "mermaid", "dist", "mermaid.min.js"),
+    path.join(__dirname, "dist", "mermaid.min.js"),
+  );
   const [e, w] = await Promise.all([ext, web]);
   if (watch) {
     await Promise.all([e.watch(), w.watch()]);

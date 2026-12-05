@@ -55,6 +55,32 @@ export function registerCommands(context: vscode.ExtensionContext, manager: Chat
     if (id) await manager.reconnect(id);
   });
 
+  register("acpChat.selectAgent", async () => {
+    const state = manager.getState();
+    const id = state.activeId ?? (await manager.createChat());
+    const items: (vscode.QuickPickItem & { agentId?: string; openSettings?: boolean })[] = state.agents.map((a) => ({
+      label: a.name,
+      description: a.command,
+      detail: a.id === state.currentAgentId ? "Текущий агент" : undefined,
+      agentId: a.id,
+    }));
+    items.push({
+      label: "$(gear) Настроить агентов…",
+      description: "acpChat.agents",
+      openSettings: true,
+    });
+    const picked = await vscode.window.showQuickPick(items, { placeHolder: "Выберите ACP-агента для текущего чата" });
+    if (!picked) return;
+    if (picked.openSettings) {
+      await vscode.commands.executeCommand("workbench.action.openSettings", "acpChat.agents");
+      return;
+    }
+    if (picked.agentId) {
+      await manager.setAgent(id, picked.agentId);
+      provider.reveal();
+    }
+  });
+
   register("acpChat.addSelection", async () => {
     const item = getSelectionContext();
     if (!item) {

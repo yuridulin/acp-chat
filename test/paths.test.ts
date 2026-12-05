@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   expandVars,
   isInsideWorkspace,
+  mapAgentPathsInText,
   mapAgentToLocal,
   mapLocalToAgent,
   normalizePath,
@@ -46,6 +47,16 @@ test("mapLocalToAgent reverses the mapping", () => {
 test("mapping normalizes windows drive letters", () => {
   const map: PathMapEntry[] = [{ from: "/workspace", to: "c:\\work\\app" }];
   assert.equal(mapAgentToLocal("/workspace/src/a.ts", map), "c:/work/app/src/a.ts");
+});
+
+test("mapAgentPathsInText rewrites prefixes inside JSON and plain text", () => {
+  const map: PathMapEntry[] = [{ from: "/workspace", to: "D:\\Life\\pointer" }];
+  assert.equal(
+    mapAgentPathsInText('{"files":["/workspace/src/a.rs","/workspace"]}', map),
+    '{"files":["d:/Life/pointer/src/a.rs","d:/Life/pointer"]}',
+  );
+  assert.equal(mapAgentPathsInText("/workspace/a.ts:3: hit\n/workspace2/b.ts", map), "d:/Life/pointer/a.ts:3: hit\n/workspace2/b.ts");
+  assert.equal(mapAgentPathsInText("see x/workspace/y", map), "see x/workspace/y");
 });
 
 test("isInsideWorkspace matches folders and their descendants only", () => {

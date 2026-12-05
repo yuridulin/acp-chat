@@ -32,36 +32,46 @@ export function positionFloating(
   align: 'left' | 'right' = 'left',
 ): void {
   const margin = 8
+  const gap = 5
   const vw = window.innerWidth
   const vh = window.innerHeight
+  el.style.maxHeight = ''
   const rect = el.getBoundingClientRect()
 
   let left = align === 'right' ? anchor.right - rect.width : anchor.left
   if (left + rect.width > vw - margin) left = vw - rect.width - margin
   if (left < margin) left = margin
-
-  let top = prefer === 'above' ? anchor.top - rect.height - 6 : anchor.bottom + 4
-  if (prefer === 'below' && top + rect.height > vh - margin) {
-    top = anchor.top - rect.height - 6
-  } else if (prefer === 'above' && top < margin) {
-    top = anchor.bottom + 4
-  }
-  if (top + rect.height > vh - margin) top = Math.max(margin, vh - rect.height - margin)
-  if (top < margin) top = margin
-
   el.style.left = `${Math.round(left)}px`
-  el.style.top = `${Math.round(top)}px`
+
+  // The popover is pinned to the edge facing the anchor, so later content changes
+  // (filtering, drill-down) grow away from the anchor instead of detaching from it.
+  const spaceAbove = anchor.top - gap - margin
+  const spaceBelow = vh - anchor.bottom - gap - margin
+  let above = prefer === 'above'
+  if (above && rect.height > spaceAbove && spaceBelow > spaceAbove) above = false
+  else if (!above && rect.height > spaceBelow && spaceAbove > spaceBelow) above = true
+
+  if (above) {
+    el.style.top = 'auto'
+    el.style.bottom = `${Math.round(vh - anchor.top + gap)}px`
+    el.style.maxHeight = `${Math.max(120, Math.round(spaceAbove))}px`
+  } else {
+    el.style.bottom = 'auto'
+    el.style.top = `${Math.round(anchor.bottom + gap)}px`
+    el.style.maxHeight = `${Math.max(120, Math.round(spaceBelow))}px`
+  }
+  el.dataset.side = above ? 'above' : 'below'
 }
 
 export function openPopover(
   content: HTMLElement,
   anchor: HTMLElement | DOMRect,
-  options: { prefer?: 'below' | 'above'; align?: 'left' | 'right'; onClose?: () => void } = {},
+  options: { prefer?: 'below' | 'above'; align?: 'left' | 'right'; bare?: boolean; onClose?: () => void } = {},
 ): () => void {
   closeFloatingMenu()
 
   const host = document.createElement('div')
-  host.className = 'floating-menu'
+  host.className = options.bare ? 'floating-menu floating-menu-bare' : 'floating-menu'
   host.append(content)
   document.body.append(host)
 

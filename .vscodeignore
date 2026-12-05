@@ -8,5 +8,6 @@ node_modules/**
 .gitignore
 tsconfig.json
 esbuild.js
-ui-harness*.html
+ui-*.html
 **/*.map
+*.vsix

@@ -2,99 +2,389 @@
   "name": "acp-chat",
   "displayName": "ACP Chat",
   "description": "Chat with any ACP agent (OpenCode, Cursor CLI, and others) in the VS Code sidebar. Local, Docker and remote agents over stdio.",
-  "version": "0.1.0",
-  "publisher": "acp-chat-dev",
+  "version": "0.2.0",
+  "publisher": "udulin",
+  "icon": "media/icon.png",
   "license": "MIT",
-  "engines": { "vscode": "^1.100.0" },
-  "categories": ["AI", "Chat"],
-  "keywords": ["acp", "agent", "chat", "opencode", "cursor"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yuridulin/acp-chat.git"
+  },
+  "homepage": "https://github.com/yuridulin/acp-chat#readme",
+  "bugs": {
+    "url": "https://github.com/yuridulin/acp-chat/issues"
+  },
+  "qna": "marketplace",
+  "galleryBanner": {
+    "color": "#18181b",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "keywords": [
+    "acp",
+    "agent",
+    "chat",
+    "opencode",
+    "cursor"
+  ],
   "main": "./dist/extension.js",
   "activationEvents": [],
   "contributes": {
     "viewsContainers": {
-      "activitybar": [{ "id": "acp-chat", "title": "ACP Chat", "icon": "media/icon.svg" }]
+      "activitybar": [
+        {
+          "id": "acp-chat",
+          "title": "ACP Chat",
+          "icon": "media/icon.svg"
+        }
+      ]
     },
     "views": {
-      "acp-chat": [{ "type": "webview", "id": "acpChat.chatView", "name": "Chat" }]
+      "acp-chat": [
+        {
+          "type": "webview",
+          "id": "acpChat.chatView",
+          "name": "ACP Chat"
+        }
+      ]
     },
     "commands": [
-      { "command": "acpChat.newChat", "title": "ACP Chat: New Chat" },
-      { "command": "acpChat.closeChat", "title": "ACP Chat: Close Chat" },
-      { "command": "acpChat.renameChat", "title": "ACP Chat: Rename Chat" },
-      { "command": "acpChat.focusChat", "title": "ACP Chat: Focus Chat" },
-      { "command": "acpChat.cancel", "title": "ACP Chat: Cancel Run" },
-      { "command": "acpChat.reconnect", "title": "ACP Chat: Reconnect Agent" },
-      { "command": "acpChat.addSelection", "title": "ACP Chat: Add Selection" },
-      { "command": "acpChat.addFile", "title": "ACP Chat: Add File" },
-      { "command": "acpChat.addFolder", "title": "ACP Chat: Add Folder" },
-      { "command": "acpChat.addProblem", "title": "ACP Chat: Add Problem" },
-      { "command": "acpChat.showLogs", "title": "ACP Chat: Show Logs" },
-      { "command": "acpChat.openSettings", "title": "ACP Chat: Open Settings" }
+      {
+        "command": "acpChat.newChat",
+        "title": "New Chat",
+        "category": "ACP Chat",
+        "icon": "$(add)"
+      },
+      {
+        "command": "acpChat.closeChat",
+        "title": "Close Chat",
+        "category": "ACP Chat"
+      },
+      {
+        "command": "acpChat.renameChat",
+        "title": "Rename Chat",
+        "category": "ACP Chat"
+      },
+      {
+        "command": "acpChat.focusChat",
+        "title": "Focus Chat",
+        "category": "ACP Chat"
+      },
+      {
+        "command": "acpChat.cancel",
+        "title": "Cancel Run",
+        "category": "ACP Chat",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "acpChat.reconnect",
+        "title": "Reconnect Agent",
+        "category": "ACP Chat",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "acpChat.selectAgent",
+        "title": "Switch ACP Agent",
+        "category": "ACP Chat",
+        "icon": "$(server-environment)"
+      },
+      {
+        "command": "acpChat.addSelection",
+        "title": "Add Selection",
+        "category": "ACP Chat"
+      },
+      {
+        "command": "acpChat.addFile",
+        "title": "Add File",
+        "category": "ACP Chat"
+      },
+      {
+        "command": "acpChat.addFolder",
+        "title": "Add Folder",
+        "category": "ACP Chat"
+      },
+      {
+        "command": "acpChat.addProblem",
+        "title": "Add Problem",
+        "category": "ACP Chat"
+      },
+      {
+        "command": "acpChat.showLogs",
+        "title": "Show Logs",
+        "category": "ACP Chat",
+        "icon": "$(output)"
+      },
+      {
+        "command": "acpChat.openSettings",
+        "title": "Open Settings",
+        "category": "ACP Chat",
+        "icon": "$(gear)"
+      }
     ],
     "submenus": [
-      { "id": "acpChat.addSubmenu", "label": "Add to ACP Chat" }
+      {
+        "id": "acpChat.addSubmenu",
+        "label": "Add to ACP Chat"
+      }
     ],
     "menus": {
       "acpChat.addSubmenu": [
-        { "command": "acpChat.addSelection", "group": "acp@1", "when": "editorHasSelection" },
-        { "command": "acpChat.addFile", "group": "acp@2" },
-        { "command": "acpChat.addFolder", "group": "acp@3" },
-        { "command": "acpChat.addProblem", "group": "acp@4" }
+        {
+          "command": "acpChat.addSelection",
+          "group": "acp@1",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "acpChat.addFile",
+          "group": "acp@2"
+        },
+        {
+          "command": "acpChat.addFolder",
+          "group": "acp@3"
+        },
+        {
+          "command": "acpChat.addProblem",
+          "group": "acp@4"
+        }
       ],
       "editor/context": [
-        { "submenu": "acpChat.addSubmenu", "group": "acpChat@1" }
+        {
+          "submenu": "acpChat.addSubmenu",
+          "group": "acpChat@1"
+        }
       ],
       "editor/title/context": [
-        { "submenu": "acpChat.addSubmenu", "group": "acpChat@1" }
+        {
+          "submenu": "acpChat.addSubmenu",
+          "group": "acpChat@1"
+        }
       ],
       "explorer/context": [
-        { "submenu": "acpChat.addSubmenu", "group": "acpChat@1" }
+        {
+          "submenu": "acpChat.addSubmenu",
+          "group": "acpChat@1"
+        }
       ],
       "scm/resourceState/context": [
-        { "submenu": "acpChat.addSubmenu", "group": "acpChat@1" }
+        {
+          "submenu": "acpChat.addSubmenu",
+          "group": "acpChat@1"
+        }
       ],
       "terminal/context": [
-        { "submenu": "acpChat.addSubmenu", "group": "acpChat@1" }
+        {
+          "submenu": "acpChat.addSubmenu",
+          "group": "acpChat@1"
+        }
       ],
       "view/item/context": [
-        { "submenu": "acpChat.addSubmenu", "group": "acpChat@1", "when": "view == workbench.panel.markers.view" }
+        {
+          "submenu": "acpChat.addSubmenu",
+          "group": "acpChat@1",
+          "when": "view == workbench.panel.markers.view"
+        }
       ],
       "view/title": [
-        { "command": "acpChat.newChat", "group": "navigation@1", "when": "view == acpChat.chatView" },
-        { "command": "acpChat.cancel", "group": "navigation@2", "when": "view == acpChat.chatView" },
-        { "command": "acpChat.showLogs", "group": "navigation@9", "when": "view == acpChat.chatView" }
+        {
+          "command": "acpChat.selectAgent",
+          "group": "navigation@0",
+          "when": "view == acpChat.chatView && acpChat.multipleAgents"
+        },
+        {
+          "command": "acpChat.reconnect",
+          "group": "navigation@1",
+          "when": "view == acpChat.chatView"
+        },
+        {
+          "command": "acpChat.showLogs",
+          "group": "navigation@2",
+          "when": "view == acpChat.chatView"
+        },
+        {
+          "command": "acpChat.openSettings",
+          "group": "navigation@3",
+          "when": "view == acpChat.chatView"
+        }
       ]
     },
     "keybindings": [
-      { "command": "acpChat.focusChat", "key": "ctrl+alt+c", "mac": "cmd+alt+c" }
+      {
+        "command": "acpChat.focusChat",
+        "key": "ctrl+alt+c",
+        "mac": "cmd+alt+c"
+      }
     ],
     "configuration": {
       "title": "ACP Chat",
       "properties": {
-        "acpChat.command": { "type": "string", "default": "agent", "description": "Command that starts the ACP server (e.g. 'opencode', 'agent', or a path to a wrapper script)." },
-        "acpChat.args": { "type": "array", "items": { "type": "string" }, "default": ["acp"], "description": "Arguments for the ACP command." },
-        "acpChat.cwd": { "type": "string", "default": "${workspaceFolder}", "description": "Working directory of the ACP process. ${workspaceFolder} is expanded." },
-        "acpChat.agentCwd": { "type": "string", "default": "", "description": "cwd sent in session/new (agent-side path). Empty means same as acpChat.cwd. For Docker use the container path, e.g. /workspace." },
-        "acpChat.env": { "type": "object", "default": {}, "description": "Extra environment variables for the ACP process." },
+        "acpChat.agents": {
+          "type": "array",
+          "default": [],
+          "description": "Named ACP agent profiles you can switch between in the chat UI. When non-empty, overrides the single acpChat.command setting.",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "command"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Unique profile ID (e.g. 'cursor', 'opencode')."
+              },
+              "name": {
+                "type": "string",
+                "description": "Display name shown in the UI (e.g. 'Cursor CLI', 'OpenCode')."
+              },
+              "command": {
+                "type": "string",
+                "description": "Executable or wrapper script path."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [
+                  "acp"
+                ],
+                "description": "Arguments passed to the command."
+              },
+              "cwd": {
+                "type": "string",
+                "default": "${workspaceFolder}",
+                "description": "Host working directory for the process."
+              },
+              "agentCwd": {
+                "type": "string",
+                "default": "",
+                "description": "Agent-side cwd for session/new (e.g. /workspace for Docker)."
+              },
+              "env": {
+                "type": "object",
+                "default": {},
+                "description": "Extra environment variables."
+              },
+              "pathMap": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "from": {
+                      "type": "string"
+                    },
+                    "to": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "from",
+                    "to"
+                  ]
+                },
+                "description": "Path mapping between agent paths (from) and local paths (to)."
+              }
+            }
+          }
+        },
+        "acpChat.defaultAgent": {
+          "type": "string",
+          "default": "",
+          "description": "ID of the default profile from acpChat.agents used for new chats. Empty means the first profile."
+        },
+        "acpChat.command": {
+          "type": "string",
+          "default": "agent",
+          "description": "Fallback command when acpChat.agents is empty (e.g. 'opencode', 'agent', or a path to a wrapper script)."
+        },
+        "acpChat.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "acp"
+          ],
+          "description": "Arguments for the ACP command."
+        },
+        "acpChat.cwd": {
+          "type": "string",
+          "default": "${workspaceFolder}",
+          "description": "Working directory of the ACP process. ${workspaceFolder} is expanded."
+        },
+        "acpChat.agentCwd": {
+          "type": "string",
+          "default": "",
+          "description": "cwd sent in session/new (agent-side path). Empty means same as acpChat.cwd. For Docker use the container path, e.g. /workspace."
+        },
+        "acpChat.env": {
+          "type": "object",
+          "default": {},
+          "description": "Extra environment variables for the ACP process."
+        },
         "acpChat.pathMap": {
           "type": "array",
-          "items": { "type": "object", "properties": { "from": { "type": "string" }, "to": { "type": "string" } }, "required": ["from", "to"] },
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ]
+          },
           "default": [],
           "description": "Path prefixes mapped between agent paths (from) and local paths (to), e.g. [{\"from\":\"/workspace\",\"to\":\"${workspaceFolder}\"}]. Longest prefix wins."
         },
-        "acpChat.idleTimeoutMinutes": { "type": "number", "default": 20, "description": "Stop the ACP process after this many idle minutes. Session id is kept for reload." },
-        "acpChat.maxActiveProcesses": { "type": "number", "default": 3, "description": "Maximum simultaneously running ACP processes. The oldest idle one is stopped first." },
-        "acpChat.permissionMode": { "type": "string", "enum": ["auto", "readOnly"], "default": "auto", "description": "auto: allow tool permissions automatically. readOnly: allow only read/search/think tools, reject the rest." },
-        "acpChat.logProtocol": { "type": "boolean", "default": false, "description": "Log JSON-RPC traffic to the ACP Chat output channel." }
+        "acpChat.idleTimeoutMinutes": {
+          "type": "number",
+          "default": 20,
+          "description": "Stop the ACP process after this many idle minutes. Session id is kept for reload."
+        },
+        "acpChat.maxActiveProcesses": {
+          "type": "number",
+          "default": 3,
+          "description": "Maximum simultaneously running ACP processes. The oldest idle one is stopped first."
+        },
+        "acpChat.permissionMode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "readOnly"
+          ],
+          "default": "auto",
+          "description": "auto: allow tool permissions automatically. readOnly: allow only read/search/think tools, reject the rest."
+        },
+        "acpChat.logProtocol": {
+          "type": "boolean",
+          "default": false,
+          "description": "Log JSON-RPC traffic to the ACP Chat output channel."
+        }
       }
     }
   },
   "scripts": {
+    "vscode:prepublish": "npm run typecheck && npm run build",
     "build": "node esbuild.js",
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc --noEmit",
     "test": "node esbuild.js --tests && node --test \"out/test/*.test.js\"",
-    "package": "vsce package --no-dependencies"
+    "package": "vsce package --no-dependencies",
+    "publish": "vsce publish --no-dependencies"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
@@ -103,6 +393,7 @@
     "dompurify": "^3.2.0",
     "esbuild": "^0.24.0",
     "marked": "^15.0.0",
+    "mermaid": "^12.4.1",
     "typescript": "^5.7.0"
   }
 }

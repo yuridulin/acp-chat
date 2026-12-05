@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<link rel="stylesheet" href="./dist/webview.css" />
+<style>
+  /* VS Code "Light+" tokens (the theme in use), swapped for Dark Modern via ?dark */
+  :root {
+    --vscode-font-family: "Segoe WPC", "Segoe UI", sans-serif;
+    --vscode-font-size: 13px;
+    --vscode-editor-font-family: Consolas, "Courier New", monospace;
+    --vscode-sideBar-background: #f3f3f3;
+    --vscode-editor-background: #ffffff;
+    --vscode-foreground: #616161;
+    --vscode-descriptionForeground: #717171;
+    --vscode-textLink-foreground: #006ab1;
+    --vscode-list-hoverBackground: #e8e8e8;
+    --vscode-list-inactiveSelectionBackground: #e4e6f1;
+    --vscode-panel-border: rgba(128, 128, 128, 0.35);
+    --vscode-focusBorder: #0090f1;
+    --vscode-input-background: #ffffff;
+    --vscode-button-background: #007acc;
+    --vscode-button-foreground: #ffffff;
+    --vscode-errorForeground: #a1260d;
+  }
+  :root.dark {
+    --vscode-sideBar-background: #181818;
+    --vscode-editor-background: #1f1f1f;
+    --vscode-foreground: #cccccc;
+    --vscode-descriptionForeground: #9d9d9d;
+    --vscode-textLink-foreground: #4daafc;
+    --vscode-list-hoverBackground: #2a2d2e;
+    --vscode-list-inactiveSelectionBackground: #37373d;
+    --vscode-panel-border: #2b2b2b;
+    --vscode-focusBorder: #0078d4;
+    --vscode-input-background: #313131;
+    --vscode-input-border: #3c3c3c;
+    --vscode-button-background: #0078d4;
+    --vscode-button-foreground: #ffffff;
+  }
+  html, body { height: 100%; margin: 0; }
+  #app { height: 100vh; }
+  #hud { position: fixed; top: 40px; right: 6px; z-index: 9999; font: 10px/1.4 Consolas, monospace; background: rgba(0,0,0,.72); color: #9f9; padding: 4px 6px; border-radius: 4px; pointer-events: none; white-space: pre; }
+</style>
+</head>
+<body data-vscode-theme-kind="vscode-light" data-mermaid-src="./dist/mermaid.min.js">
+<div id="hud"></div>
+<div id="app"></div>
+<script>
+  // ---- perf probes -------------------------------------------------------
+  window.__perf = { longTasks: [], frames: [], messages: 0 };
+  try {
+    new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) window.__perf.longTasks.push(Math.round(e.duration));
+    }).observe({ type: "longtask", buffered: true });
+  } catch {}
+  (function frameLoop(prev) {
+    requestAnimationFrame((t) => {
+      if (prev) window.__perf.frames.push(t - prev);
+      frameLoop(t);
+    });
+  })();
+  window.__perfReset = () => { window.__perf.longTasks = []; window.__perf.frames = []; window.__perf.messages = 0; };
+  window.__perfSummary = () => {
+    const f = window.__perf.frames;
+    const janky = f.filter((d) => d > 50).length;
+    const worst = f.length ? Math.max(...f) : 0;
+    const lt = window.__perf.longTasks;
+    return { frames: f.length, janky, worstFrame: Math.round(worst), longTasks: lt.length, longestTask: lt.length ? Math.max(...lt) : 0, messages: window.__perf.messages };
+  };
+  setInterval(() => { const s = window.__perfSummary(); document.getElementById("hud").textContent = `frames ${s.frames} jank>50ms ${s.janky} worst ${s.worstFrame}ms\nlongtasks ${s.longTasks} max ${s.longestTask}ms msgs ${s.messages}`; }, 250);
+
+  if (location.search.includes("dark")) {
+    document.documentElement.classList.add("dark");
+    document.body.dataset.vscodeThemeKind = "vscode-dark";
+  }
+
+  // ---- fake host with the same 16ms batching as the extension ------------
+  const outbox = [];
+  let flushTimer = 0;
+  function host(msg) {
+    const last = outbox[outbox.length - 1];
+    if (last && last.type === "itemPatched" && msg.type === "itemPatched" && last.chatId === msg.chatId && last.id === msg.id) {
+      last.patch = { ...last.patch, ...msg.patch };
+      if (msg.appendText !== undefined) last.appendText = (last.appendText || "") + msg.appendText;
+    } else outbox.push(msg.type === "itemPatched" ? { ...msg, patch: { ...msg.patch } } : msg);
+    if (!flushTimer) flushTimer = setTimeout(() => {
+      flushTimer = 0;
+      const messages = outbox.splice(0);
+      window.__perf.messages++;
+      window.postMessage(messages.length === 1 ? messages[0] : { type: "batch", messages }, "*");
+    }, 16);
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let seq = 0;
+  const uid = (p) => p + (++seq);
+  window.__posted = [];
+
+  const CHAT = "c1";
+  const modelParams = [
+    { id: "effort", name: "Effort", category: "thought_level", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }, { value: "max", name: "Max" }] },
+    { id: "fast", name: "Fast", category: "model_config", currentValue: "false", options: [{ value: "false", name: "Off" }, { value: "true", name: "On" }] },
+  ];
+  const state = {
+    tabs: [{ id: CHAT, title: "Опиши проект", status: "idle" }, { id: "c2", title: "Ну что ты брат", status: "idle" }],
+    activeId: CHAT, status: "idle", draft: "", items: [], context: [], queue: [],
+    agents: [{ id: "cursor", name: "Cursor CLI", command: "agent" }, { id: "opencode", name: "OpenCode", command: "opencode" }],
+    currentAgentId: "cursor",
+    configOptions: [
+      { id: "mode", name: "Mode", category: "mode", currentValue: "agent", options: [{ value: "agent", name: "Agent" }, { value: "ask", name: "Ask" }, { value: "plan", name: "Plan" }] },
+      ...modelParams,
+    ],
+    models: ["Auto|default", "Composer 2.5|composer-2.5", "Claude Opus 5.5|claude-opus-5-5", "Claude Fable 5.2|claude-fable-5-2", "GPT 6.2 Astra|gpt-6.2-astra", "GPT 6.2 Sol|gpt-6.2-sol", "Gemini 4 Neon|gemini-4-neon", "Grok 4.7|grok-4.7", "DeepSeek V4.1 Flash|deepseek-v41-flash"].map((s) => { const [name, modelId] = s.split("|"); return { name, modelId }; }),
+    currentModelId: "composer-2.5", permissionMode: "auto",
+  };
+
+  window.acquireVsCodeApi = () => ({ postMessage: (m) => { window.__posted.push(m); onWebview(m); } });
+
+  function onWebview(m) {
+    switch (m.type) {
+      case "ready": host({ type: "state", state: JSON.parse(JSON.stringify(state)) }); break;
+      case "setModel": setTimeout(() => { state.currentModelId = m.modelId; host({ type: "config", chatId: CHAT, configOptions: state.configOptions, models: state.models, currentModelId: m.modelId }); }, 180); break;
+      case "setConfig": setTimeout(() => { const o = state.configOptions.find((c) => c.id === m.configId); if (o) o.currentValue = m.value; host({ type: "config", chatId: CHAT, configOptions: state.configOptions, models: state.models, currentModelId: state.currentModelId }); }, 180); break;
+      case "setAgent": setTimeout(() => { state.currentAgentId = m.agentId; host({ type: "state", state: JSON.parse(JSON.stringify(state)) }); }, 120); break;
+      case "send": runScenario(m.text); break;
+    }
+  }
+
+  async function stream(itemId, text, chunk, delay) {
+    for (let i = 0; i < text.length; i += chunk) {
+      host({ type: "itemPatched", chatId: CHAT, id: itemId, patch: {}, appendText: text.slice(i, i + chunk) });
+      if (delay) await sleep(delay);
+    }
+  }
+  function add(item) { host({ type: "itemAdded", chatId: CHAT, item }); return item; }
+  function patch(id, p) { host({ type: "itemPatched", chatId: CHAT, id, patch: p }); }
+  function status(s) { host({ type: "status", chatId: CHAT, status: s }); host({ type: "tabs", tabs: state.tabs.map((t) => t.id === CHAT ? { ...t, status: s } : t), activeId: CHAT }); }
+
+  const bigFile = Array.from({ length: 300 }, (_, i) => `line ${i + 1}: const value${i} = compute(${i});`).join("\n");
+  const ANSWER = [
+    "## Обзор проекта\n\n**Pointer** — локальный агент с web-UI. Ключевые модули:\n\n",
+    "| Модуль | Назначение | Строк |\n|---|---|---:|\n| `server` | HTTP + WS | 1 240 |\n| `agent` | цикл агента | 2 310 |\n| `ui` | веб-клиент | 3 905 |\n\n",
+    "Нажмите <kbd>Ctrl</kbd>+<kbd>Enter</kbd>, чтобы отправить. Цвет <span style=\"color:#c0392b\">важного</span> текста.<br>Перенос строки через `<br>`.\n\n",
+    "<details><summary>Подробности сборки</summary>\n\nСборка идёт через `cargo build --release`, затем `rust-embed` упаковывает UI.\n\n</details>\n\n",
+    "### Поток данных\n\n```mermaid\nflowchart LR\n  UI[Web UI] -->|WS| S[Server]\n  S --> A[Agent loop]\n  A -->|tools| T[(Workspace)]\n  A -->|LLM| M{{Model}}\n  M --> A\n```\n\n",
+    "### Карточка статуса (HTML)\n\n```html\n<div style=\"display:flex;gap:8px;align-items:center;padding:10px;border:1px solid #ccc;border-radius:8px\">\n  <b style=\"color:#2e7d32\">●</b> Все сервисы работают\n  <button>Обновить</button>\n</div>\n```\n\n",
+    "Пример кода:\n\n```rust\nfn main() {\n    let server = Server::bind(\"127.0.0.1:8080\");\n    server.run().await;\n}\n```\n\n",
+  ].filter((part) => !(location.search.includes("nomermaid") && part.includes("```mermaid"))).join("") + Array.from({ length: 14 }, (_, i) => `${i + 1}. Пункт списка номер ${i + 1} с \`inline code\` и [ссылкой](https://example.com/${i}) — немного текста, чтобы абзац был длиннее и переносился.\n`).join("") + "\nГотово.";
+
+  async function runScenario(text) {
+    add({ kind: "user", id: uid("u"), text, context: [] });
+    status("running");
+    const th = add({ kind: "thought", id: uid("t"), text: "" });
+    await stream(th.id, "Пользователь просит описать проект. Сначала прочитаю SPEC, ARCH и ROADMAP, затем посмотрю Cargo.toml и структуру src. После этого сведу всё в краткое описание с диаграммой потоков данных. ".repeat(3), 6, 8);
+    // next step starts immediately — the thought must close right now, not later
+    const reads = ["docs/SPEC.md", "docs/ARCH.md", "docs/ROADMAP.md", "Cargo.toml"];
+    for (const p of reads) {
+      const t = add({ kind: "tool", id: uid("tool"), toolCallId: uid("call"), title: "Read " + p, toolKind: "read", status: "in_progress", content: [], locations: [{ path: "D:/Life/pointer/" + p }], rawInput: JSON.stringify({ path: "/workspace/" + p }) });
+      await sleep(70);
+      patch(t.id, { status: "completed", rawOutput: JSON.stringify({ content: "# " + p + "\n\nlorem ipsum ".repeat(200) }) });
+    }
+    const s1 = add({ kind: "tool", id: uid("tool"), toolCallId: uid("call"), title: "Glob", toolKind: "search", status: "in_progress", content: [], locations: [], rawInput: JSON.stringify({ glob_pattern: "**/*.rs", target_directory: "/workspace/src" }) });
+    await sleep(90);
+    patch(s1.id, { status: "completed", rawOutput: JSON.stringify({ files: ["/workspace/src/main.rs", "/workspace/src/server/mod.rs", "/workspace/src/agent/loop.rs", "/workspace/src/agent/tools.rs", "/workspace/src/ui/embed.rs"] }) });
+    const s2 = add({ kind: "tool", id: uid("tool"), toolCallId: uid("call"), title: "Grep", toolKind: "search", status: "in_progress", content: [], locations: [], rawInput: JSON.stringify({ pattern: "TODO\\(perf\\)", path: "/workspace" }) });
+    await sleep(60);
+    patch(s2.id, { status: "completed", rawOutput: JSON.stringify({ totalFiles: 0, truncated: false }) });
+    const sh = add({ kind: "tool", id: uid("tool"), toolCallId: uid("call"), title: "Terminal", toolKind: "execute", status: "in_progress", content: [], locations: [], rawInput: JSON.stringify({ command: "cargo test --workspace 2>&1 | tail -n 20" }) });
+    let out = "";
+    for (let i = 0; i < 12; i++) { out += `test agent::tests::case_${i} ... ok\n`; patch(sh.id, { rawOutput: out }); await sleep(25); }
+    patch(sh.id, { status: "completed", rawOutput: out + "\ntest result: ok. 12 passed; 0 failed" });
+    const ed = add({ kind: "tool", id: uid("tool"), toolCallId: uid("call"), title: "Edit", toolKind: "edit", status: "in_progress", content: [], locations: [{ path: "D:/Life/pointer/AGENTS.md" }] });
+    await sleep(60);
+    patch(ed.id, { status: "completed", content: [{ type: "diff", path: "D:/Life/pointer/src/agent/loop.rs", oldText: bigFile, newText: bigFile.replace("line 150: const value149 = compute(149);", "line 150: const value149 = compute_fast(149, &cache);\nline 150b: cache.warm();") }] });
+    const mcp = add({ kind: "tool", id: uid("tool"), toolCallId: uid("call"), title: "welltory.get_sleep", toolKind: "other", status: "in_progress", content: [], locations: [], rawInput: JSON.stringify({ from: "2026-12-01", to: "2026-12-05", metrics: ["hrv", "rhr"], detailed: true }) });
+    await sleep(80);
+    patch(mcp.id, { status: "completed", rawOutput: JSON.stringify({ days: 5, avg_hrv: 48.2, avg_rhr: 57, notes: null }) });
+    const th2 = add({ kind: "thought", id: uid("t"), text: "" });
+    await stream(th2.id, "Достаточно данных, пишу ответ.", 4, 10);
+    const a = add({ kind: "assistant", id: uid("a"), text: "" });
+    await stream(a.id, ANSWER, 3, 3);
+    status("idle");
+    window.__done = true;
+  }
+</script>
+<script src="./dist/webview.js"></script>
+</body>
+</html>
