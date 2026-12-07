@@ -424,12 +424,18 @@ export class ChatManager {
     if (this.activeId) this.warmup(this.activeId);
   }
 
-  // Connect lazily-but-eagerly: load models/config so the picker works before sending.
+  // Connect lazily-but-eagerly for fresh chats; tabs linked to a saved sessionId reconnect explicitly.
   private warmup(id: string): void {
     const entry = this.entries.get(id);
     if (!entry || entry.runtime.ready || entry.runtime.starting) return;
+    if (entry.chat.sessionId) return;
     void this.ensureRuntime(entry).catch(() => {
-      // errors surface as notices/status; warmup must not throw
+      if (this.entries.get(id) !== entry) return;
+      if (!entry.runtime.ready && entry.runtime.status === "starting") {
+        entry.runtime.status = "idle";
+        entry.runtime.error = undefined;
+        this.broadcastStatus(id);
+      }
     });
   }
 
@@ -1483,7 +1489,11 @@ export class ChatManager {
     this.resolvePendingQuestions(entry, { action: "cancel" });
     this.resolvePendingPermissions(entry, { outcome: "cancelled" });
     if (wasStarting) {
-      // spawnRuntime's catch will surface a single clear diagnostic notice.
+      if (runtime.status === "starting") {
+        runtime.status = "idle";
+        runtime.error = undefined;
+        this.broadcastStatus(chat.id);
+      }
       return;
     }
     if (wasRunning) {

@@ -139,7 +139,7 @@ export function renderComposer(
 
   const needsReconnect =
     state.status === "error" ||
-    (!!state.sessionId && state.agentConnected !== true && state.status !== "running" && state.status !== "starting");
+    (!!state.sessionId && state.agentConnected !== true && state.status !== "running");
   refs.reconnect.hidden = !needsReconnect;
   refs.reconnect.title =
     state.error ??
