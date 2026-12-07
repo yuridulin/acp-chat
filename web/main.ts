@@ -1,7 +1,7 @@
 // Webview entry: Cursor-style layout, host message routing, scroll behavior.
 
 import "./styles.css";
-import type { HostMessage, WebviewMessage, WebviewState } from "../src/webview/protocol";
+import type { ChatStatus, HostMessage, WebviewMessage, WebviewState } from "../src/webview/protocol";
 import {
   appendItem,
   removeItem,
@@ -37,7 +37,14 @@ let sessionCursor: string | undefined;
 let following = true;
 /** Scroll events caused by our own scrollTop writes are not user intent. */
 let ignoreScroll = 0;
-const NEAR_BOTTOM = 10;
+/** How close to the bottom still counts as "following the live tail". */
+const NEAR_BOTTOM = 24;
+/** Ephemeral "agent is working" row; it is not part of the persisted transcript. */
+let workingEl: HTMLElement | null = null;
+const WORKING_TEXT: Partial<Record<ChatStatus, string>> = {
+  starting: "Подключаюсь к агенту…",
+  running: "Планирую следующие шаги…",
+};
 
 function post(message: WebviewMessage): void {
   vscode.postMessage(message);
@@ -154,7 +161,63 @@ function pauseFollow(): void {
   following = false;
   updateJump();
 }
+/** Last real transcript node, ignoring the ephemeral working row. */
+function contentTail(): HTMLElement | null {
+  if (!view) return null;
+  for (let i = view.transcript.children.length - 1; i >= 0; i--) {
+    const el = view.transcript.children[i];
+    if (el instanceof HTMLElement && !el.classList.contains("chat-working")) return el;
+  }
+  return null;
+}
+function tailIsLive(el: HTMLElement | null): boolean {
+  if (el === null) return false;
+  return el.dataset.streaming === "true" || el.dataset.status === "running" || el.dataset.live === "true";
+}
+/** The agent is blocked on a permission or question card; that card is its own status. */
+function tailAwaitsUser(el: HTMLElement | null): boolean {
+  return el !== null && el.classList.contains("chat-question") && el.querySelector(".question-actions") !== null;
+}
+function createWorking(): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "chat-working";
+  row.setAttribute("role", "status");
+  row.setAttribute("aria-live", "polite");
+  const spin = document.createElement("span");
+  spin.className = "chat-spinner";
+  const label = document.createElement("span");
+  label.className = "chat-working-label shimmer";
+  row.append(spin, label);
+  return row;
+}
+/** Keeps a "planning next moves" line under the last message while the run has nothing live to show. */
+function syncWorking(): void {
+  if (!view || !state) return;
+  const text = WORKING_TEXT[state.status];
+  const tail = contentTail();
+  const show =
+    text !== undefined &&
+    state.activeId !== null &&
+    state.items.length > 0 &&
+    !tailIsLive(tail) &&
+    !tailAwaitsUser(tail);
+  if (!show) {
+    if (workingEl !== null) {
+      workingEl.remove();
+      workingEl = null;
+    }
+    return;
+  }
+  if (workingEl === null || !workingEl.isConnected) workingEl = createWorking();
+  const label = workingEl.querySelector<HTMLElement>(".chat-working-label");
+  if (label !== null && label.textContent !== text) label.textContent = text;
+  if (view.transcript.lastElementChild !== workingEl) {
+    workingEl.classList.add("chat-enter");
+    view.transcript.append(workingEl);
+  }
+}
 function onTranscriptChange(): void {
+  syncWorking();
   if (following) pinBottom();
   else updateJump();
 }
@@ -214,6 +277,7 @@ function apply(message: HostMessage): void {
       if (message.chatId !== state.activeId) return;
       state.items = state.items.filter((item) => item.id !== message.id);
       removeItem(view.transcript, message.id);
+      onTranscriptChange();
       return;
     case "tabs":
       state.tabs = message.tabs;
@@ -234,6 +298,7 @@ function apply(message: HostMessage): void {
             agentName: activeAgentName(state),
           });
         }
+        onTranscriptChange();
         renderComposer(view.composer, state, actions);
       }
       renderTabs(view.tabs, state.tabs, state.activeId, actions);
@@ -300,6 +365,7 @@ function renderAll(): void {
     status: state.status,
     agentName: activeAgentName(state),
   });
+  syncWorking();
   renderComposer(view.composer, state, actions);
   if (keepScroll !== null) {
     ignoreScroll++;
@@ -370,7 +436,12 @@ function init(): void {
 
   scroller.addEventListener("scroll", () => {
     if (ignoreScroll > 0) return;
-    updateJump();
+    // The scrollbar is the source of truth: reaching the bottom re-pins the live tail.
+    const atBottom = distanceFromBottom() <= NEAR_BOTTOM;
+    if (atBottom !== following) {
+      following = atBottom;
+      updateJump();
+    }
   }, { passive: true });
   scroller.addEventListener("wheel", (event) => {
     const nested = nestedScroller(event.target, scroller);
@@ -380,19 +451,44 @@ function init(): void {
       if (event.deltaY < 0 && !atTop) return;
       if (event.deltaY > 0 && !atBottom) return;
     }
-    if (event.deltaY < 0) pauseFollow();
+    if (event.deltaY < 0) {
+      // Only unpin when the transcript actually overflows; a short chat must
+      // keep following new messages, and a pending pin must not swallow the gesture.
+      if (scroller.scrollHeight > scroller.clientHeight + 1) pauseFollow();
+    } else if (event.deltaY > 0) {
+      // The wheel scroll lands after the event; re-pin if it reached the bottom.
+      requestAnimationFrame(() => {
+        if (!following && distanceFromBottom() <= NEAR_BOTTOM) {
+          following = true;
+          updateJump();
+        }
+      });
+    }
   }, { passive: true });
   scroller.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     const rect = scroller.getBoundingClientRect();
-    if (event.clientX >= rect.right - 14) pauseFollow();
+    if (event.clientX >= rect.right - 14 && scroller.scrollHeight > scroller.clientHeight + 1) pauseFollow();
   });
-  scroller.addEventListener("touchstart", (event) => {
+  window.addEventListener("pointerup", () => {
+    if (!following && distanceFromBottom() <= NEAR_BOTTOM) {
+      following = true;
+      updateJump();
+    }
+  });
+  scroller.addEventListener("touchmove", (event) => {
     if (nestedScroller(event.target, scroller)) return;
-    pauseFollow();
+    if (scroller.scrollHeight > scroller.clientHeight + 1) pauseFollow();
+  }, { passive: true });
+  scroller.addEventListener("touchend", () => {
+    if (!following && distanceFromBottom() <= NEAR_BOTTOM) {
+      following = true;
+      updateJump();
+    }
   }, { passive: true });
   scroller.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home") pauseFollow();
+    if (event.key !== "ArrowUp" && event.key !== "PageUp" && event.key !== "Home") return;
+    if (scroller.scrollHeight > scroller.clientHeight + 1) pauseFollow();
   });
   const mutations = new MutationObserver(() => onTranscriptChange());
   mutations.observe(transcript, { childList: true, subtree: true, characterData: true });

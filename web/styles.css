@@ -1259,6 +1259,29 @@ button {
   flex-shrink: 0;
 }
 
+/* Ephemeral "Planning next moves" line while the run has nothing live to show. */
+
+.chat-working {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 7px;
+  min-height: 20px;
+  color: var(--fg-muted);
+  font-size: var(--text-base);
+  line-height: 20px;
+  user-select: none;
+}
+
+.chat-working .chat-spinner {
+  width: 11px;
+  height: 11px;
+}
+
+.chat-working-label {
+  font-weight: 500;
+}
+
 /* Shimmer (running text) */
 
 .shimmer {
