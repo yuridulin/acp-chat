@@ -2613,6 +2613,29 @@ pre.chat-kv-val {
   flex-shrink: 0;
 }
 
+.agent-link-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--red);
+  box-shadow: 0 0 0 1px var(--red-border);
+}
+
+.agent-link-dot[data-state="on"] {
+  background: var(--green);
+  box-shadow: 0 0 0 1px var(--green-border);
+}
+
+.agent-link-dot[data-state="connecting"] {
+  background: var(--amber);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.composer-connecting .agent-link-dot {
+  margin-left: 2px;
+}
+
 /* Model settings popover (Cursor-style two independent cards: main + submenu) */
 
 .model-settings-shell {

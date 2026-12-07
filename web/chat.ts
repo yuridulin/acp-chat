@@ -163,13 +163,43 @@ function flushStream(node: HTMLElement): void {
 
 // ------------------------------------------------------------- thoughts
 
-function relativeAgoMs(ms: number): string {
-  const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+const TURN_META_TICK_MS = 60_000;
+let turnMetaTicker: number | null = null;
+
+function relativeAgoMs(ms: number, now = Date.now()): string {
+  const mins = Math.max(0, Math.round((now - ms) / 60000));
   if (mins < 1) return "только что";
   if (mins < 60) return `${mins} мин назад`;
   const hours = Math.round(mins / 60);
   if (hours < 24) return `${hours} ч назад`;
   return `${Math.round(hours / 24)} д назад`;
+}
+
+function formatExactClock(ms: number, now = Date.now()): string {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  const today = new Date(now);
+  if (d.toDateString() === today.toDateString()) return time;
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return `вчера ${time}`;
+  return d.toLocaleString("ru-RU", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function ensureTurnMetaTicker(): void {
+  if (turnMetaTicker !== null) return;
+  turnMetaTicker = window.setInterval(() => refreshAllTurnMetaTimes(), TURN_META_TICK_MS);
+}
+
+export function refreshAllTurnMetaTimes(root: ParentNode = document): void {
+  root.querySelectorAll<HTMLElement>(".turn-meta[data-finished-at]").forEach((meta) => {
+    updateTurnMetaText(meta);
+  });
 }
 
 function formatDurationMs(ms: number): string {
@@ -180,14 +210,32 @@ function formatDurationMs(ms: number): string {
   return rest > 0 ? `${mins} мин ${rest} с` : `${mins} мин`;
 }
 
-function formatTurnMeta(stats: AssistantTurnStats): string {
+function updateTurnMetaText(meta: HTMLElement, now = Date.now()): void {
+  const finishedAt = Number(meta.dataset.finishedAt);
+  if (!Number.isFinite(finishedAt)) return;
   const parts: string[] = [];
-  parts.push(stats.agentLinked ? "Агент подключён" : "Без связи с агентом");
-  if (stats.finishedAt) parts.push(relativeAgoMs(stats.finishedAt));
-  if (stats.durationMs !== undefined) parts.push(formatDurationMs(stats.durationMs));
-  if (stats.tokensPerSec !== undefined) parts.push(`${stats.tokensPerSec} tok/s`);
-  if (stats.cacheHitPct !== undefined) parts.push(`кэш ${stats.cacheHitPct}%`);
-  return parts.join(" · ");
+  const exact = formatExactClock(finishedAt, now);
+  const rel = relativeAgoMs(finishedAt, now);
+  parts.push(rel === "только что" ? exact : `${exact} · ${rel}`);
+  const durationMs = Number(meta.dataset.durationMs);
+  if (Number.isFinite(durationMs)) parts.push(formatDurationMs(durationMs));
+  const tps = Number(meta.dataset.tokensPerSec);
+  if (Number.isFinite(tps)) parts.push(`${tps} tok/s`);
+  const cache = meta.dataset.cacheHitPct;
+  if (cache !== undefined && cache !== "") parts.push(`кэш ${cache}%`);
+  meta.textContent = parts.join(" · ");
+  meta.title = new Date(finishedAt).toLocaleString("ru-RU");
+}
+
+function applyTurnMetaEl(meta: HTMLElement, stats: AssistantTurnStats): void {
+  meta.dataset.finishedAt = String(stats.finishedAt);
+  if (stats.durationMs !== undefined) meta.dataset.durationMs = String(stats.durationMs);
+  else delete meta.dataset.durationMs;
+  if (stats.tokensPerSec !== undefined) meta.dataset.tokensPerSec = String(stats.tokensPerSec);
+  else delete meta.dataset.tokensPerSec;
+  if (stats.cacheHitPct !== undefined) meta.dataset.cacheHitPct = String(stats.cacheHitPct);
+  else delete meta.dataset.cacheHitPct;
+  updateTurnMetaText(meta);
 }
 
 function paintTurnMeta(host: HTMLElement, stats: AssistantTurnStats | undefined): void {
@@ -201,8 +249,7 @@ function paintTurnMeta(host: HTMLElement, stats: AssistantTurnStats | undefined)
     meta = span("turn-meta");
     actions.append(meta);
   }
-  meta.textContent = formatTurnMeta(stats);
-  meta.title = meta.textContent;
+  applyTurnMetaEl(meta, stats);
 }
 
 function thoughtDuration(details: HTMLElement): string {
@@ -577,6 +624,7 @@ export function renderList(
   actions: UiActions,
   heroInfo?: EmptyHeroInfo,
 ): void {
+  ensureTurnMetaTicker();
   actionsByContainer.set(container, actions);
   openState(container);
   container.replaceChildren();
@@ -597,6 +645,7 @@ export function renderList(
 }
 
 export function appendItem(container: HTMLElement, item: ChatItem, actions: UiActions): void {
+  ensureTurnMetaTicker();
   actionsByContainer.set(container, actions);
   container.querySelector(".chat-empty-hero")?.remove();
   const chatId = container.dataset.chatId ?? "";
@@ -832,8 +881,7 @@ function createAssistant(
   turnActions.append(copy);
   if (item.stats) {
     const meta = span("turn-meta");
-    meta.textContent = formatTurnMeta(item.stats);
-    meta.title = meta.textContent;
+    applyTurnMetaEl(meta, item.stats);
     turnActions.append(meta);
   }
   wrap.append(turnActions);

@@ -132,6 +132,7 @@ export function renderComposer(
   autoGrow(refs.textarea);
   syncChips(refs);
   renderControls(refs);
+  syncAgentLink(refs);
   renderReview(refs);
   renderQueue(refs);
   syncSend(refs);
@@ -799,6 +800,39 @@ function contextIcon(kind: ContextItem["kind"]): IconName {
   }
 }
 
+function agentLinkDot(state: WebviewState): HTMLElement {
+  const dot = element("span", "agent-link-dot");
+  paintAgentLinkDot(dot, state);
+  return dot;
+}
+
+function paintAgentLinkDot(dot: HTMLElement, state: WebviewState): void {
+  if (state.status === "starting") {
+    dot.dataset.state = "connecting";
+    dot.title = "Подключение к агенту…";
+    return;
+  }
+  if (state.agentConnected === true) {
+    dot.dataset.state = "on";
+    dot.title = "Агент подключён";
+    return;
+  }
+  dot.dataset.state = "off";
+  dot.title = "Нет связи с агентом";
+}
+
+function syncAgentLink(refs: ComposerRefs): void {
+  const state = refs.state;
+  if (!state) return;
+  const dots = refs.left.querySelectorAll<HTMLElement>(".agent-link-dot");
+  if (dots.length === 0) {
+    const connecting = refs.left.querySelector<HTMLElement>(".composer-connecting");
+    if (connecting !== null) connecting.append(agentLinkDot(state));
+    return;
+  }
+  dots.forEach((dot) => paintAgentLinkDot(dot, state));
+}
+
 function shortContextName(label: string): string {
   const normalized = label.replace(/\\/g, "/");
   const idx = normalized.lastIndexOf("/");
@@ -812,6 +846,8 @@ function renderControls(refs: ComposerRefs): void {
   const signature = JSON.stringify([
     state.activeId,
     state.status,
+    state.agentConnected,
+    state.awaitingAgent,
     state.configOptions,
     state.models,
     state.currentModelId,
@@ -894,7 +930,7 @@ function renderControls(refs: ComposerRefs): void {
     const parts = currentModelParts(state, modelParams);
     const modelLabel = element("span", "model-btn-name");
     modelLabel.textContent = parts.name;
-    modelButton.append(modelLabel);
+    modelButton.append(modelLabel, agentLinkDot(state));
     if (parts.sub !== "") {
       const sub = element("span", "model-btn-sub");
       sub.textContent = parts.sub;
@@ -1656,4 +1692,6 @@ function element<K extends keyof HTMLElementTagNameMap>(
   className?: string,
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
- 
+  if (className !== undefined) node.className = className;
+  return node;
+}
