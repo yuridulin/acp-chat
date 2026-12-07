@@ -2629,7 +2629,7 @@ pre.chat-kv-val {
 
 .agent-link-dot[data-state="connecting"] {
   background: var(--amber);
-  animation: pulse 1.2s ease-in-out infinite;
+  animation: chat-pulse 1.2s ease-in-out infinite;
 }
 
 .composer-connecting .agent-link-dot {
