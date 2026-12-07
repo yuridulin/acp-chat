@@ -137,8 +137,15 @@ export function renderComposer(
   syncSend(refs);
   paintUsageButton(refs.usage, state.usage);
 
-  refs.reconnect.hidden = state.status !== "error";
-  refs.reconnect.title = state.error ?? "Переподключиться к агенту";
+  const needsReconnect =
+    state.status === "error" ||
+    (!!state.sessionId && state.agentConnected !== true && state.status !== "running" && state.status !== "starting");
+  refs.reconnect.hidden = !needsReconnect;
+  refs.reconnect.title =
+    state.error ??
+    (state.sessionId && state.agentConnected !== true
+      ? "Загрузить привязанную сессию у агента"
+      : "Переподключиться к агенту");
   refs.settingsBtn.hidden = state.status !== "error";
   refs.lastChatId = state.activeId;
 }

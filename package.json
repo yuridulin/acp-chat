@@ -2,7 +2,7 @@
   "name": "acp-chat",
   "displayName": "ACP Chat",
   "description": "Chat with any ACP agent (OpenCode, Cursor CLI, and others) in the VS Code sidebar. Local, Docker and remote agents over stdio.",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "publisher": "udulin",
   "icon": "media/icon.png",
   "license": "MIT",

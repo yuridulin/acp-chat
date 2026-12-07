@@ -698,9 +698,14 @@ button {
   cursor: pointer;
 }
 
-.chat-transcript > .chat-settled {
+.chat-transcript > .chat-settled:not(.chat-assistant) {
   content-visibility: auto;
   contain-intrinsic-size: auto 48px;
+}
+
+.chat-transcript > .chat-settled.chat-assistant .chat-md {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 
 .chat-transcript > * {
@@ -972,6 +977,8 @@ button {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  overflow: visible;
+  padding-bottom: 2px;
 }
 
 .chat-assistant[data-streaming="true"] .chat-turn-actions {
@@ -981,11 +988,24 @@ button {
 .chat-turn-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: 16px;
-  margin: 0 0 -4px;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-height: 22px;
+  margin: 4px 0 0;
+  padding: 0;
   opacity: 0;
+  overflow: visible;
   transition: opacity var(--motion-fast) var(--ease-out);
+}
+
+.turn-meta {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: min(100%, 520px);
 }
 
 .chat-assistant:hover .chat-turn-actions,

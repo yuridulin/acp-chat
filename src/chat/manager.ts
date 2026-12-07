@@ -1,19 +1,22 @@
 // Owns chats, ACP processes, streaming updates and persistence.
 
 import * as vscode from "vscode";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 import { AcpClient } from "../acp/client";
 import { cidFilePath, stopContainer } from "../acp/containers";
-import { readCursorContext } from "../acp/cursorStore";
+import { cursorStoreExists, readCursorContext, readCursorProjectPaths } from "../acp/cursorStore";
 import {
   expandVars,
   isInsideWorkspace,
   mapAgentToLocal,
   mapLocalToAgent,
 } from "../acp/paths";
+import { canonicalCwd, projectPathsFit, sessionsForOpenFolder, sharedAgentCwds } from "../acp/sessionList";
+import type { ProjectFit, SessionListScope } from "../acp/sessionList";
 import { mapAgentPathsInText, type PathMapEntry } from "../acp/paths";
 import type { PermissionMode } from "../acp/permissions";
 import { AcpSession, isAuthError } from "../acp/session";
@@ -53,12 +56,14 @@ import type {
 } from "../webview/protocol";
 import { configToView, modesToView, modelsToView } from "../webview/protocol";
 import type { CommandView } from "../webview/protocol";
-import { isActivePromptError } from "./prompt";
+import { isActivePromptError, isRetriableStreamError, MAX_STREAM_RETRIES, STREAM_CONTINUE_TEXT } from "./prompt";
+import { buildAssistantTurnStats } from "./turnStats";
 import { ChatStore } from "./store";
 import type { StoredChat } from "./store";
 import { titleFromText } from "./titles";
 
 const LAST_MODELS_KEY = "acpChat.lastModels";
+const WORKSPACE_SESSIONS_KEY = "acpChat.workspaceSessions";
 
 function commandsToView(commands: AvailableCommand[] | undefined): CommandView[] {
   return (commands ?? [])
@@ -169,6 +174,8 @@ interface ChatRuntime {
   hostBashRoute?: RegisteredRoute;
   /** Captured outputs from host_bash calls (Cursor CLI only sends {success:true} in ACP updates). */
   hostBashOutputs?: { command: string; output: string }[];
+  /** Wall clock when the current prompt turn started. */
+  turnStartedAt?: number;
 }
 
 interface ChatEntry {
@@ -236,6 +243,7 @@ export class ChatManager {
   private readonly entries = new Map<string, ChatEntry>();
   private readonly hostBashMcp = new HostBashMcpServer();
   private activeId: string | null = null;
+  private workspaceSessions?: Set<string>;
 
   constructor(private readonly opts: ManagerOptions) {}
 
@@ -281,6 +289,8 @@ export class ChatManager {
         modes: [],
         currentModeId: null,
         usage: null,
+        sessionId: null,
+        agentConnected: false,
         workspaceRoots: this.workspaceRoots(),
       };
     }
@@ -305,15 +315,27 @@ export class ChatManager {
       modes: modeOptions(runtime),
       currentModeId: runtime.modes?.currentModeId ?? null,
       usage: chat.usage ?? null,
+      sessionId: chat.sessionId ?? null,
+      agentConnected: this.agentConnected(runtime),
       workspaceRoots: this.workspaceRoots(),
     };
+  }
+
+  private agentConnected(runtime: ChatRuntime): boolean {
+    return !!(
+      runtime.ready &&
+      runtime.session &&
+      runtime.client &&
+      !runtime.client.closed &&
+      runtime.transport?.alive
+    );
   }
 
   private workspaceRoots(): string[] {
     return this.opts.workspaceFolders().map((folder) => folder.replace(/\\/g, "/").replace(/\/+$/, ""));
   }
 
-  async createChat(agentId?: string, sessionId?: string): Promise<string> {
+  async createChat(agentId?: string, sessionId?: string, opts?: { connect?: boolean }): Promise<string> {
     const now = Date.now();
     const activeAgentId = this.activeId ? this.entries.get(this.activeId)?.chat.agentId : undefined;
     const defaultId = agentId ?? activeAgentId ?? this.defaultAgentId();
@@ -331,6 +353,7 @@ export class ChatManager {
       config: {},
     };
     this.entries.set(chat.id, this.createEntry(chat));
+    this.rememberSession(chat.sessionId);
     this.activeId = chat.id;
     try {
       await this.opts.store.save(chat);
@@ -340,7 +363,14 @@ export class ChatManager {
     await this.persistTabs();
     this.broadcastTabs();
     this.opts.broadcast({ type: "state", state: this.getState() });
-    this.warmup(chat.id);
+    if (opts?.connect !== false) this.warmup(chat.id);
+    else if (sessionId) {
+      this.addNotice(
+        this.entries.get(chat.id)!.chat,
+        "Сессия привязана. Нажмите «Переподключить», чтобы загрузить историю у агента.",
+        "info",
+      );
+    }
     return chat.id;
   }
 
@@ -510,6 +540,7 @@ export class ChatManager {
     const wasRunning = runtime.status === "running";
     const previousSeq = runtime.promptSeq ?? 0;
     const turn = (runtime.promptSeq = previousSeq + 1);
+    if (!wasRunning) runtime.turnStartedAt = Date.now();
     runtime.activePrompts = (runtime.activePrompts ?? 0) + 1;
     if (!wasRunning) {
       runtime.status = "running";
@@ -536,8 +567,35 @@ export class ChatManager {
       runtime.activePrompts = Math.max(0, (runtime.activePrompts ?? 1) - 1);
     };
     const blocks = this.buildPrompt(chat, text, usedContext);
+    const continueBlocks: ContentBlock[] = [{ type: "text", text: STREAM_CONTINUE_TEXT }];
+    let streamRetries = 0;
+    let promptBlocks = blocks;
     try {
-      const response = await session.prompt(blocks);
+      let response: Awaited<ReturnType<typeof session.prompt>> | undefined;
+      for (;;) {
+        let failed: unknown;
+        try {
+          response = await session.prompt(promptBlocks);
+        } catch (err) {
+          failed = err;
+        }
+        if (this.entries.get(id) !== entry || runtime.promptSeq !== turn) break;
+        const dropped =
+          failed !== undefined
+            ? isRetriableStreamError(failed)
+            : isRetriableStreamError(this.assistantTail(entry));
+        if (runtime.cancelTimer || !dropped || streamRetries >= MAX_STREAM_RETRIES) {
+          if (failed !== undefined) throw failed;
+          break;
+        }
+        streamRetries++;
+        this.failTurnTools(entry, turn);
+        runtime.currentAssistantId = null;
+        runtime.currentThoughtId = null;
+        this.addNotice(entry.chat, "Связь с моделью прервалась, продолжаю…", "info");
+        logger.info("Retriable stream error; continuing the turn");
+        promptBlocks = continueBlocks;
+      }
       settlePrompt();
       if (this.entries.get(id) !== entry) return;
       // A newer steer owns the merged turn; its response settles the run.
@@ -547,6 +605,7 @@ export class ChatManager {
       }
       this.failTurnTools(entry, turn);
       this.addSpent(entry, response?.usage);
+      this.attachTurnStats(entry, response?.usage);
       this.refreshCursorUsage(entry);
       runtime.status = "idle";
       runtime.error = undefined;
@@ -1326,16 +1385,19 @@ export class ChatManager {
             runtime.replaying = false;
           }
           chat.sessionId = loaded.sessionId ?? chat.sessionId;
+          this.rememberSession(chat.sessionId);
         } catch (err) {
           logger.info("session/load failed: " + errorMessage(err));
           this.addNotice(chat, "Could not restore previous session; starting a new one", "info");
           chat.usage = undefined;
           const created = await session.newSession();
           chat.sessionId = created.sessionId ?? session.sessionId ?? chat.sessionId;
+          this.rememberSession(chat.sessionId);
         }
       } else {
         const created = await session.newSession();
         chat.sessionId = created.sessionId ?? session.sessionId ?? chat.sessionId;
+        this.rememberSession(chat.sessionId);
       }
     } catch (err) {
       if (isAuthError(err)) {
@@ -1765,6 +1827,19 @@ export class ChatManager {
     this.scheduleSave(entry);
   }
 
+  private attachTurnStats(entry: ChatEntry, usage: PromptUsage | null | undefined): void {
+    const { chat, runtime } = entry;
+    const stats = buildAssistantTurnStats(usage, runtime.turnStartedAt, this.agentConnected(runtime));
+    runtime.turnStartedAt = undefined;
+    for (let i = chat.items.length - 1; i >= 0; i--) {
+      const item = chat.items[i];
+      if (item.kind !== "assistant") continue;
+      item.stats = stats;
+      this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch: { stats } });
+      break;
+    }
+  }
+
   private addSpent(entry: ChatEntry, turn: PromptUsage | null | undefined): void {
     if (!turn || typeof turn !== "object") return;
     const n = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
@@ -1949,6 +2024,63 @@ export class ChatManager {
     }
   }
 
+  private workspaceSessionIds(): Set<string> {
+    if (!this.workspaceSessions) {
+      const saved = this.opts.context.workspaceState.get<string[]>(WORKSPACE_SESSIONS_KEY) ?? [];
+      this.workspaceSessions = new Set(saved.filter((item) => typeof item === "string" && item !== ""));
+    }
+    return this.workspaceSessions;
+  }
+
+  private rememberSession(sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    const ids = this.workspaceSessionIds();
+    if (ids.has(sessionId)) return;
+    ids.add(sessionId);
+    const list = [...ids];
+    const trimmed = list.length > 400 ? list.slice(list.length - 400) : list;
+    this.workspaceSessions = new Set(trimmed);
+    void this.opts.context.workspaceState.update(WORKSPACE_SESSIONS_KEY, trimmed);
+  }
+
+  private sessionListScope(chat: StoredChat): SessionListScope {
+    const folders = this.opts.workspaceFolders();
+    const roots = folders.length > 0 ? folders : [process.cwd()];
+    const vars = { workspaceFolder: roots[0] };
+    const agent = this.resolveAgent(chat);
+    const agentCwd = agent.agentCwd ? expandVars(agent.agentCwd, vars) : expandVars(agent.cwd, vars);
+    return { roots, agentCwd, pathMap: this.pathMap(chat), ownedSessionIds: this.workspaceSessionIds() };
+  }
+
+  private localRootFor(cwd: string, scope: SessionListScope): string | undefined {
+    const map = scope.pathMap ?? [];
+    const want = canonicalCwd(cwd);
+    const local = canonicalCwd(mapAgentToLocal(cwd, map));
+    for (const root of scope.roots) {
+      const norm = canonicalCwd(root);
+      if (norm === want || norm === local) return root;
+    }
+    if (want && sharedAgentCwds(scope.roots, scope.agentCwd, map).has(want)) return scope.roots[0];
+    return undefined;
+  }
+
+  private projectFit(session: { sessionId: string; cwd?: string }, scope: SessionListScope): ProjectFit {
+    const cwd = session.cwd ?? "";
+    if (!cwd || !cursorStoreExists(session.sessionId)) return "unknown";
+    const root = this.localRootFor(cwd, scope);
+    if (!root) return "unknown";
+    const paths = readCursorProjectPaths(session.sessionId, cwd);
+    if (!paths) return "unknown";
+    return projectPathsFit(paths, (rel) => existsSync(path.join(root, ...rel.split("/"))));
+  }
+
+  private sessionsForWorkspace<T extends { sessionId: string; cwd?: string }>(
+    sessions: T[],
+    scope: SessionListScope,
+  ): T[] {
+    return sessionsForOpenFolder(sessions, scope, (session) => this.projectFit(session, scope));
+  }
+
   async listSessions(id: string, requestId: number, cursor?: string): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry) {
@@ -1966,25 +2098,50 @@ export class ChatManager {
       this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
       return;
     }
-    const vars = { workspaceFolder: this.opts.workspaceFolders()[0] ?? process.cwd() };
-    const agent = this.resolveAgent(entry.chat);
-    const agentCwd = agent.agentCwd ? expandVars(agent.agentCwd, vars) : expandVars(agent.cwd, vars);
+    for (const other of this.entries.values()) this.rememberSession(other.chat.sessionId);
+    const scope = this.sessionListScope(entry.chat);
     try {
-      const result = await session.listSessions(agentCwd, cursor);
-      if (!result) {
-        this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
-        return;
+      const collected: { sessionId: string; title: string; updatedAt?: string }[] = [];
+      const seen = new Set<string>();
+      let cursorArg = cursor;
+      let nextCursor: string | undefined;
+      for (let page = 0; page < 20; page++) {
+        let result;
+        try {
+          result = await session.listSessions(scope.agentCwd, cursorArg);
+        } catch (err) {
+          if (page === 0) throw err;
+          break;
+        }
+        if (!result) {
+          if (page === 0) {
+            this.opts.broadcast({ type: "sessionList", requestId, sessions: [], unsupported: true });
+            return;
+          }
+          break;
+        }
+        const batch = result.sessions ?? [];
+        const matched = this.sessionsForWorkspace(batch, scope);
+        for (const item of matched) {
+          if (seen.has(item.sessionId)) continue;
+          seen.add(item.sessionId);
+          collected.push({
+            sessionId: item.sessionId,
+            title: item.title && item.title !== "" ? item.title : item.sessionId.slice(0, 8),
+            updatedAt: item.updatedAt,
+          });
+        }
+        nextCursor = result.nextCursor && result.nextCursor !== "" ? result.nextCursor : undefined;
+        const kept = new Set(matched.map((item) => item.sessionId));
+        const hasOtherFolders = batch.some((item) => !kept.has(item.sessionId));
+        if (!nextCursor || !hasOtherFolders || matched.length > 0) break;
+        cursorArg = nextCursor;
       }
-      const sessions = (result.sessions ?? []).map((item) => ({
-        sessionId: item.sessionId,
-        title: item.title && item.title !== "" ? item.title : item.sessionId.slice(0, 8),
-        updatedAt: item.updatedAt,
-      }));
       this.opts.broadcast({
         type: "sessionList",
         requestId,
-        sessions,
-        nextCursor: result.nextCursor ?? undefined,
+        sessions: collected,
+        nextCursor,
       });
     } catch (err) {
       logger.info("session/list failed: " + errorMessage(err));
@@ -1997,12 +2154,24 @@ export class ChatManager {
     if (!entry) return;
     const hasUser = entry.chat.items.some((item) => item.kind === "user");
     if (hasUser) {
-      await this.createChat(entry.chat.agentId, sessionId);
+      await this.createChat(entry.chat.agentId, sessionId, { connect: false });
       return;
     }
+    await this.killRuntime(entry);
     entry.chat.sessionId = sessionId;
+    this.rememberSession(sessionId);
     entry.chat.items = [];
-    await this.reconnect(chatId);
+    entry.chat.usage = undefined;
+    entry.runtime.agentUsage = false;
+    entry.runtime.status = "idle";
+    entry.runtime.error = undefined;
+    this.scheduleSave(entry);
+    this.opts.broadcast({ type: "state", state: this.getState() });
+    this.addNotice(
+      entry.chat,
+      "Сессия привязана. Нажмите «Переподключить», чтобы загрузить историю у агента.",
+      "info",
+    );
   }
 
   private handleQuestion(entry: ChatEntry, pending: PendingQuestion): Promise<QuestionAnswer> {
@@ -2100,6 +2269,17 @@ export class ChatManager {
   }
 
   // ---- helpers ----
+
+  /** Tail of the assistant bubble written by the prompt that just finished. */
+  private assistantTail(entry: ChatEntry): string {
+    const id = entry.runtime.currentAssistantId;
+    if (!id) return "";
+    const item = entry.chat.items.find(
+      (candidate): candidate is Extract<ChatItem, { kind: "assistant" }> =>
+        candidate.kind === "assistant" && candidate.id === id,
+    );
+    return item ? item.text.slice(-500) : "";
+  }
 
   private buildPrompt(chat: StoredChat, text: string, context: ContextItem[]): ContentBlock[] {
     const map = this.pathMap(chat);

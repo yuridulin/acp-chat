@@ -121,7 +121,7 @@ function showSessionList(
     onSelect: () => post({ type: "openSession", chatId, sessionId: session.sessionId }),
   }));
   if (items.length === 0) {
-    items.push({ label: "Нет сессий", disabled: true, onSelect: () => undefined });
+    items.push({ label: "Нет сессий в этой папке", disabled: true, onSelect: () => undefined });
   }
   if (nextCursor) {
     const cursor = nextCursor;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { latestRootBlobId, parseRootBlob, readCursorContext } from "../src/acp/cursorStore";
+import { cursorConfigDir, latestRootBlobId, parseRootBlob, readCursorContext } from "../src/acp/cursorStore";
 
 function varint(value: number): number[] {
   const out: number[] = [];
@@ -90,4 +90,10 @@ test("readCursorContext reads the latest root blob from a session store", { skip
   assert.equal(readCursorContext("missing", root), undefined);
   assert.equal(readCursorContext("../escape", root), undefined);
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("cursor config dir follows CURSOR_CONFIG_DIR and XDG_CONFIG_HOME", () => {
+  assert.equal(cursorConfigDir({ CURSOR_CONFIG_DIR: "/opt/cursor-cfg" }, "/home/me"), "/opt/cursor-cfg");
+  assert.equal(cursorConfigDir({ XDG_CONFIG_HOME: "/home/me/.config" }, "/home/me"), path.join("/home/me/.config", "cursor"));
+  assert.equal(cursorConfigDir({}, "/home/me"), path.join("/home/me", ".cursor"));
 });

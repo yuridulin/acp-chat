@@ -2,6 +2,7 @@
 // Renders ChatItem protocol items into .chat-* DOM. No vscode imports.
 
 import type {
+  AssistantTurnStats,
   ChatItem,
   ChatStatus,
   ContextItem,
@@ -161,6 +162,48 @@ function flushStream(node: HTMLElement): void {
 }
 
 // ------------------------------------------------------------- thoughts
+
+function relativeAgoMs(ms: number): string {
+  const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (mins < 1) return "только что";
+  if (mins < 60) return `${mins} мин назад`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} ч назад`;
+  return `${Math.round(hours / 24)} д назад`;
+}
+
+function formatDurationMs(ms: number): string {
+  const secs = Math.max(1, Math.round(ms / 1000));
+  if (secs < 60) return `${secs} с`;
+  const mins = Math.floor(secs / 60);
+  const rest = secs % 60;
+  return rest > 0 ? `${mins} мин ${rest} с` : `${mins} мин`;
+}
+
+function formatTurnMeta(stats: AssistantTurnStats): string {
+  const parts: string[] = [];
+  parts.push(stats.agentLinked ? "Агент подключён" : "Без связи с агентом");
+  if (stats.finishedAt) parts.push(relativeAgoMs(stats.finishedAt));
+  if (stats.durationMs !== undefined) parts.push(formatDurationMs(stats.durationMs));
+  if (stats.tokensPerSec !== undefined) parts.push(`${stats.tokensPerSec} tok/s`);
+  if (stats.cacheHitPct !== undefined) parts.push(`кэш ${stats.cacheHitPct}%`);
+  return parts.join(" · ");
+}
+
+function paintTurnMeta(host: HTMLElement, stats: AssistantTurnStats | undefined): void {
+  const actions = host.querySelector<HTMLElement>(".chat-turn-actions") ?? host;
+  let meta = actions.querySelector<HTMLElement>(".turn-meta");
+  if (!stats) {
+    meta?.remove();
+    return;
+  }
+  if (!meta) {
+    meta = span("turn-meta");
+    actions.append(meta);
+  }
+  meta.textContent = formatTurnMeta(stats);
+  meta.title = meta.textContent;
+}
 
 function thoughtDuration(details: HTMLElement): string {
   const start = thoughtStarts.get(details);
@@ -585,6 +628,10 @@ export function updateItem(container: HTMLElement, item: ChatItem, appendText?: 
     return;
   }
 
+  if (item.kind === "assistant" && item.stats !== undefined) {
+    paintTurnMeta(current, item.stats);
+  }
+
   if (appendText !== undefined && (item.kind === "assistant" || item.kind === "thought")) {
     const body = current.querySelector<HTMLElement>(".chat-md");
     if (body !== null) {
@@ -783,6 +830,12 @@ function createAssistant(
     actions.copy(item.text);
   });
   turnActions.append(copy);
+  if (item.stats) {
+    const meta = span("turn-meta");
+    meta.textContent = formatTurnMeta(item.stats);
+    meta.title = meta.textContent;
+    turnActions.append(meta);
+  }
   wrap.append(turnActions);
 
   return wrap;

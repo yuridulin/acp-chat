@@ -88,9 +88,19 @@ export interface QuestionAnswer {
   text?: string;
 }
 
+/** Metrics for a completed assistant turn (shown next to the copy button). */
+export interface AssistantTurnStats {
+  finishedAt: number;
+  durationMs?: number;
+  outputTokens?: number;
+  tokensPerSec?: number;
+  cacheHitPct?: number;
+  agentLinked: boolean;
+}
+
 export type ChatItem =
   | { kind: "user"; id: string; text: string; context: ContextItem[] }
-  | { kind: "assistant"; id: string; text: string }
+  | { kind: "assistant"; id: string; text: string; stats?: AssistantTurnStats }
   | { kind: "thought"; id: string; text: string }
   | {
       kind: "tool"; id: string; toolCallId: string; title: string;
@@ -162,6 +172,10 @@ export interface WebviewState {
   modes: ModeView[];
   currentModeId: string | null;
   usage?: UsageView | null;
+  /** ACP session id when the tab is linked to agent history (may be offline until reconnect). */
+  sessionId?: string | null;
+  /** Live ACP process is up and session is loaded. */
+  agentConnected?: boolean;
   /** Local workspace folders with forward slashes; used to show project-relative paths. */
   workspaceRoots?: string[];
 }

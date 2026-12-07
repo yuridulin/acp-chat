@@ -1,11 +1,13 @@
 // Context usage that the Cursor CLI keeps in its local ACP session store
-// (~/.cursor/acp-sessions/<sessionId>/store.db). Cursor does not report usage over ACP,
+// (<config>/acp-sessions/<sessionId>/store.db). Cursor does not report usage over ACP,
 // and the store format is internal, so every step is defensive: surprises yield undefined.
+// Config dir matches the CLI: CURSOR_CONFIG_DIR, else $XDG_CONFIG_HOME/cursor, else ~/.cursor.
 // This file must NOT import vscode.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { projectPathsFromText } from "./sessionList";
 
 export interface ContextCategory {
   id: string;
@@ -46,12 +48,53 @@ function loadSqlite(): SqliteModule | null {
   return sqlite;
 }
 
+export function cursorConfigDir(env: NodeJS.ProcessEnv = process.env, home = os.homedir()): string {
+  const override = env.CURSOR_CONFIG_DIR?.trim();
+  if (override) return override;
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  if (xdg) return path.join(xdg, "cursor");
+  return path.join(home, ".cursor");
+}
+
 export function defaultCursorStoreRoot(): string {
-  return path.join(os.homedir(), ".cursor", "acp-sessions");
+  return path.join(cursorConfigDir(), "acp-sessions");
 }
 
 export function cursorStoreExists(sessionId: string, root = defaultCursorStoreRoot()): boolean {
   return /^[\w-]+$/.test(sessionId) && fs.existsSync(path.join(root, sessionId, "store.db"));
+}
+
+/** Relative project paths mentioned in a Cursor ACP session, for workspace matching. */
+export function readCursorProjectPaths(sessionId: string, cwd: string, root = defaultCursorStoreRoot()): string[] | undefined {
+  if (!cursorStoreExists(sessionId, root)) return undefined;
+  const mod = loadSqlite();
+  if (!mod) return undefined;
+  let db: SqliteDatabase | undefined;
+  try {
+    db = new mod.DatabaseSync(path.join(root, sessionId, "store.db"), { readOnly: true });
+    const rows = db.prepare("select data from blobs limit 60").all();
+    const found: string[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const data = (row as { data?: unknown } | null)?.data;
+      if (!(data instanceof Uint8Array)) continue;
+      for (const rel of projectPathsFromText(Buffer.from(data).toString("utf8"), cwd)) {
+        if (seen.has(rel)) continue;
+        seen.add(rel);
+        found.push(rel);
+        if (found.length >= 12) return found;
+      }
+    }
+    return found;
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // already closed
+    }
+  }
 }
 
 export function readCursorContext(sessionId: string, root = defaultCursorStoreRoot()): CursorContextUsage | undefined {
