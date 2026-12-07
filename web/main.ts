@@ -291,6 +291,8 @@ function apply(message: HostMessage): void {
       if (message.chatId === state.activeId) {
         state.status = message.status;
         state.error = message.error;
+        if (message.agentConnected !== undefined) state.agentConnected = message.agentConnected;
+        if (message.awaitingAgent !== undefined) state.awaitingAgent = message.awaitingAgent;
         if (message.status !== "running") settleStreaming(view.transcript);
         if (state.items.length === 0) {
           renderList(view.transcript, state.items, actions, {

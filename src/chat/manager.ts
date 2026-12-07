@@ -176,6 +176,8 @@ interface ChatRuntime {
   hostBashOutputs?: { command: string; output: string }[];
   /** Wall clock when the current prompt turn started. */
   turnStartedAt?: number;
+  /** Show Reconnect until the agent process is started (explicit or after a drop). */
+  awaitingAgent?: boolean;
 }
 
 interface ChatEntry {
@@ -291,6 +293,7 @@ export class ChatManager {
         usage: null,
         sessionId: null,
         agentConnected: false,
+        awaitingAgent: false,
         workspaceRoots: this.workspaceRoots(),
       };
     }
@@ -317,6 +320,7 @@ export class ChatManager {
       usage: chat.usage ?? null,
       sessionId: chat.sessionId ?? null,
       agentConnected: this.agentConnected(runtime),
+      awaitingAgent: runtime.awaitingAgent === true,
       workspaceRoots: this.workspaceRoots(),
     };
   }
@@ -1071,6 +1075,7 @@ export class ChatManager {
         pendingPermissions: new Map(),
         currentModelId: chat.model ?? null,
         queue: [],
+        awaitingAgent: !!chat.sessionId,
       },
     };
   }
@@ -1425,6 +1430,7 @@ export class ChatManager {
     runtime.ready = true;
     runtime.status = "idle";
     runtime.error = undefined;
+    runtime.awaitingAgent = false;
     this.scheduleSave(entry);
     this.broadcastStatus(chat.id);
     this.refreshCursorUsage(entry);
@@ -1439,6 +1445,7 @@ export class ChatManager {
 
   private async killRuntime(entry: ChatEntry): Promise<void> {
     const runtime = entry.runtime;
+    if (runtime.ready) runtime.awaitingAgent = true;
     runtime.ready = false;
     this.clearTimers(runtime);
     const client = runtime.client;
@@ -2175,6 +2182,7 @@ export class ChatManager {
     entry.runtime.agentUsage = false;
     entry.runtime.status = "idle";
     entry.runtime.error = undefined;
+    entry.runtime.awaitingAgent = true;
     this.scheduleSave(entry);
     this.opts.broadcast({ type: "state", state: this.getState() });
     this.addNotice(
@@ -2365,6 +2373,8 @@ export class ChatManager {
       chatId,
       status: entry.runtime.status,
       error: entry.runtime.error,
+      agentConnected: this.agentConnected(entry.runtime),
+      awaitingAgent: entry.runtime.awaitingAgent === true,
     });
     this.broadcastTabs();
   }

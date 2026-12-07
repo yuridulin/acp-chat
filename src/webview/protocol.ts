@@ -176,6 +176,8 @@ export interface WebviewState {
   sessionId?: string | null;
   /** Live ACP process is up and session is loaded. */
   agentConnected?: boolean;
+  /** User must press Reconnect (bound session or process was stopped). */
+  awaitingAgent?: boolean;
   /** Local workspace folders with forward slashes; used to show project-relative paths. */
   workspaceRoots?: string[];
 }
@@ -187,7 +189,14 @@ export type HostMessage =
   | { type: "itemPatched"; chatId: string; id: string; patch: Record<string, unknown>; appendText?: string }
   | { type: "itemRemoved"; chatId: string; id: string }
   | { type: "tabs"; tabs: TabInfo[]; activeId: string | null }
-  | { type: "status"; chatId: string; status: ChatStatus; error?: string }
+  | {
+      type: "status";
+      chatId: string;
+      status: ChatStatus;
+      error?: string;
+      agentConnected?: boolean;
+      awaitingAgent?: boolean;
+    }
   | { type: "context"; chatId: string; context: ContextItem[] }
   | { type: "config"; chatId: string; configOptions: ConfigOptionView[]; models: ModelView[]; currentModelId: string | null }
   | { type: "agents"; chatId: string; agents: AgentProfileView[]; currentAgentId: string | null }

@@ -138,14 +138,11 @@ export function renderComposer(
   paintUsageButton(refs.usage, state.usage);
 
   const needsReconnect =
-    state.status === "error" ||
-    (!!state.sessionId && state.agentConnected !== true && state.status !== "running");
+    state.status !== "running" &&
+    state.status !== "starting" &&
+    (state.status === "error" || state.awaitingAgent === true);
   refs.reconnect.hidden = !needsReconnect;
-  refs.reconnect.title =
-    state.error ??
-    (state.sessionId && state.agentConnected !== true
-      ? "Загрузить привязанную сессию у агента"
-      : "Переподключиться к агенту");
+  refs.reconnect.title = state.error ?? "Переподключиться к агенту";
   refs.settingsBtn.hidden = state.status !== "error";
   refs.lastChatId = state.activeId;
 }
@@ -1659,6 +1656,4 @@ function element<K extends keyof HTMLElementTagNameMap>(
   className?: string,
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
-  if (className !== undefined) node.className = className;
-  return node;
-}
+ 
