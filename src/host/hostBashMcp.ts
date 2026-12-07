@@ -443,7 +443,7 @@ export class HostBashMcpServer {
         return jsonRpcResult(msg.id, {
           protocolVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "acp-chat-host-bash", version: "0.5.1" },
+          serverInfo: { name: "acp-chat-host-bash", version: "0.5.2" },
         });
       }
       case "ping":

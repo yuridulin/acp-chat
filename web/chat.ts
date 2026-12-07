@@ -9,6 +9,7 @@ import type {
   Question,
   QuestionAnswer,
   QuestionField,
+  SendMode,
   ToolContent,
 } from "../src/webview/protocol";
 import type { PlanEntry, ToolKind, ToolStatus } from "../src/acp/types";
@@ -22,7 +23,7 @@ export interface EmptyHeroInfo {
 }
 
 export interface UiActions {
-  send(chatId: string, text: string, context: ContextItem[]): void;
+  send(chatId: string, text: string, context: ContextItem[], mode?: SendMode): void;
   cancel(chatId: string): void;
   newTab(): void;
   closeTab(chatId: string): void;
@@ -46,7 +47,7 @@ export interface UiActions {
   addImage(chatId: string, data: string, mimeType: string, label: string): void;
   clearQueue(chatId: string): void;
   removeQueue(chatId: string, queueId: string): void;
-  promoteQueue(chatId: string, queueId: string): void;
+  steerQueue(chatId: string, queueId: string): void;
   editQueue(chatId: string, queueId: string): void;
   restoreComposer(chatId: string, text: string, context: ContextItem[]): void;
   draft(chatId: string, text: string): void;

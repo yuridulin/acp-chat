@@ -7,6 +7,7 @@ import type {
   ContextItem,
   FileSearchResult,
   ModelView,
+  SendMode,
   WebviewState,
 } from "../src/webview/protocol";
 import { turnDiffs, type UiActions } from "./chat";
@@ -327,7 +328,8 @@ function ensure(container: HTMLElement): ComposerRefs {
 
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     event.preventDefault();
-    doSend(refs);
+    const queue = refs.status === "running" && (event.ctrlKey || event.metaKey);
+    doSend(refs, queue ? "queue" : "steer");
   });
 
   send.addEventListener("click", () => doSend(refs));
@@ -1465,7 +1467,7 @@ function scheduleDraft(refs: ComposerRefs): void {
   }, DRAFT_DELAY);
 }
 
-function doSend(refs: ComposerRefs): void {
+function doSend(refs: ComposerRefs, mode: SendMode = "steer"): void {
   const text = refs.textarea.value.trim();
   if (refs.chatId === "" || text === "") return;
 
@@ -1478,7 +1480,7 @@ function doSend(refs: ComposerRefs): void {
     refs.draftTimer = null;
   }
 
-  refs.actions?.send(refs.chatId, text, refs.context);
+  refs.actions?.send(refs.chatId, text, refs.context, refs.status === "running" ? mode : undefined);
   localDrafts.set(refs.chatId, "");
   refs.textarea.value = "";
   autoGrow(refs.textarea);
@@ -1492,7 +1494,9 @@ function syncSend(refs: ComposerRefs): void {
   refs.send.disabled = refs.chatId === "" || !hasText;
   refs.send.dataset.state = hasText ? "ready" : "idle";
   refs.send.hidden = running && !hasText;
-  const label = running ? "В очередь (Enter)" : "Отправить (Enter)";
+  const label = running
+    ? "Направить в текущий ход (Enter) · в очередь (Ctrl+Enter)"
+    : "Отправить (Enter)";
   refs.send.title = label;
   refs.send.setAttribute("aria-label", label);
   setIcon(refs.sendIcon, "arrowUp");
@@ -1564,7 +1568,7 @@ function renderQueue(refs: ComposerRefs): void {
     const now = element("button", "chat-queue-action");
     now.type = "button";
     now.textContent = "Сейчас";
-    now.addEventListener("click", () => refs.actions?.promoteQueue(refs.chatId, item.id));
+    now.addEventListener("click", () => refs.actions?.steerQueue(refs.chatId, item.id));
     const remove = element("button", "chat-queue-action");
     remove.type = "button";
     remove.textContent = "Удалить";

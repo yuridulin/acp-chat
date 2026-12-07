@@ -106,7 +106,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.manager.warmupActive();
         return;
       case "send":
-        await this.manager.send(msg.chatId, msg.text, msg.context);
+        await this.manager.send(msg.chatId, msg.text, msg.context, { mode: msg.mode });
         return;
       case "cancel":
         await this.manager.cancel(msg.chatId);
@@ -179,8 +179,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case "removeQueue":
         this.manager.removeQueueItem(msg.chatId, msg.queueId);
         return;
-      case "promoteQueue":
-        this.manager.promoteQueueItem(msg.chatId, msg.queueId);
+      case "steerQueue":
+        this.manager.steerQueueItem(msg.chatId, msg.queueId);
         return;
       case "editQueue":
         this.manager.editQueueItem(msg.chatId, msg.queueId);

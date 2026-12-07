@@ -51,7 +51,7 @@ function post(message: WebviewMessage): void {
 }
 
 const actions: UiActions = {
-  send: (chatId, text, context) => post({ type: "send", chatId, text, context }),
+  send: (chatId, text, context, mode) => post({ type: "send", chatId, text, context, mode }),
   cancel: (chatId) => post({ type: "cancel", chatId }),
   newTab: () => post({ type: "newTab" }),
   closeTab: (chatId) => post({ type: "closeTab", chatId }),
@@ -76,7 +76,7 @@ const actions: UiActions = {
   addImage: (chatId, data, mimeType, label) => post({ type: "addImage", chatId, data, mimeType, label }),
   clearQueue: (chatId) => post({ type: "clearQueue", chatId }),
   removeQueue: (chatId, queueId) => post({ type: "removeQueue", chatId, queueId }),
-  promoteQueue: (chatId, queueId) => post({ type: "promoteQueue", chatId, queueId }),
+  steerQueue: (chatId, queueId) => post({ type: "steerQueue", chatId, queueId }),
   editQueue: (chatId, queueId) => post({ type: "editQueue", chatId, queueId }),
   restoreComposer: (chatId, text, context) => post({ type: "restoreComposer", chatId, text, context }),
   draft: (chatId, text) => post({ type: "draft", chatId, text }),

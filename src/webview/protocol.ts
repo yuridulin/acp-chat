@@ -16,6 +16,8 @@ export interface ContextItem {
   mimeType?: string;
 }
 
+export type SendMode = "steer" | "queue";
+
 export interface QueueItemView { id: string; text: string; context: ContextItem[] }
 
 export interface CommandView {
@@ -187,7 +189,7 @@ export type HostMessage =
 // webview -> host
 export type WebviewMessage =
   | { type: "ready" }
-  | { type: "send"; chatId: string; text: string; context: ContextItem[] }
+  | { type: "send"; chatId: string; text: string; context: ContextItem[]; mode?: SendMode }
   | { type: "cancel"; chatId: string }
   | { type: "newTab" }
   | { type: "closeTab"; chatId: string }
@@ -211,7 +213,7 @@ export type WebviewMessage =
   | { type: "addImage"; chatId: string; data: string; mimeType: string; label: string }
   | { type: "clearQueue"; chatId: string }
   | { type: "removeQueue"; chatId: string; queueId: string }
-  | { type: "promoteQueue"; chatId: string; queueId: string }
+  | { type: "steerQueue"; chatId: string; queueId: string }
   | { type: "editQueue"; chatId: string; queueId: string }
   | { type: "restoreComposer"; chatId: string; text: string; context: ContextItem[] }
   | { type: "listSessions"; chatId: string; requestId: number; cursor?: string }
