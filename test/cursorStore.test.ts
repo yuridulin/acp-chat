@@ -167,6 +167,59 @@ test("readCursorSessionTranscript strips user_query tags", { skip: sqlite === nu
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+test("readCursorSessionTranscript reads JSON message blobs from the current store", { skip: sqlite === null }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-json-transcript-"));
+  const sessionId = "22222222-3333-4444-5555-666666666666";
+  fs.mkdirSync(path.join(root, sessionId));
+  const systemId = blobId(21);
+  const userId = blobId(22);
+  const toolId = blobId(23);
+  const assistantId = blobId(24);
+  const rootId = blobId(25);
+  const db = new sqlite!.DatabaseSync(path.join(root, sessionId, "store.db"));
+  db.exec("create table blobs (id text primary key, data blob); create table meta (key text primary key, value text);");
+  const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value), "utf8");
+  insertBlob(db, systemId, json({ role: "system", content: "system prompt" }));
+  insertBlob(
+    db,
+    userId,
+    json({
+      role: "user",
+      content: [
+        { type: "text", text: "<user_info>workspace</user_info>" },
+        { type: "text", text: "<timestamp>now</timestamp>\n<user_query>Сделай задачу</user_query>" },
+        { type: "image", image: { hex: "00" } },
+      ],
+    }),
+  );
+  insertBlob(db, toolId, json({ role: "tool", content: [] }));
+  insertBlob(
+    db,
+    assistantId,
+    json({
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "", signature: "secret" },
+        { type: "text", text: "Готово" },
+        { type: "tool-call", toolName: "Read" },
+      ],
+    }),
+  );
+  insertBlob(db, rootId, Uint8Array.from([...bytes(1, [...systemId]), ...bytes(1, [...userId]), ...bytes(1, [...toolId]), ...bytes(1, [...assistantId])]));
+  const meta = JSON.stringify({ name: "JSON чат", latestRootBlobId: Buffer.from(rootId).toString("hex") });
+  db.prepare("insert into meta values (?, ?)").run("0", Buffer.from(meta).toString("hex"));
+  db.close();
+
+  const transcript = readCursorSessionTranscript(sessionId, root);
+  assert.deepEqual(transcript?.lines, [
+    { role: "user", text: "Сделай задачу" },
+    { role: "assistant", text: "Готово" },
+  ]);
+  assert.equal(transcript?.title, "JSON чат");
+  assert.equal(transcript?.partial, true);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
 test("cursor config dir follows CURSOR_CONFIG_DIR and XDG_CONFIG_HOME", () => {
   assert.equal(cursorConfigDir({ CURSOR_CONFIG_DIR: "/opt/cursor-cfg" }, "/home/me"), "/opt/cursor-cfg");
   assert.equal(cursorConfigDir({ XDG_CONFIG_HOME: "/home/me/.config" }, "/home/me"), path.join("/home/me/.config", "cursor"));

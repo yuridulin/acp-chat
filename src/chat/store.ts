@@ -12,6 +12,8 @@ export interface StoredChat {
   title: string;
   agentId?: string;
   sessionId?: string;
+  /** A session shown for reading only; not bound until the user resumes it. */
+  historySessionId?: string;
   createdAt: number;
   updatedAt: number;
   items: ChatItem[];
@@ -62,6 +64,7 @@ function normalize(data: Record<string, unknown>): StoredChat {
     title: typeof data.title === "string" ? data.title : "New chat",
     agentId: typeof data.agentId === "string" ? data.agentId : undefined,
     sessionId: typeof data.sessionId === "string" ? data.sessionId : undefined,
+    historySessionId: typeof data.historySessionId === "string" ? data.historySessionId : undefined,
     createdAt: asNumber(data.createdAt, 0),
     updatedAt: asNumber(data.updatedAt, 0),
     items: Array.isArray(data.items) ? (data.items as ChatItem[]) : [],

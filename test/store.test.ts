@@ -35,6 +35,7 @@ async function withStore(fn: (store: ChatStore, dir: string) => Promise<void>): 
 test("saves and loads a chat roundtrip", async () => {
   await withStore(async (store) => {
     const chat = makeChat("a", {
+      historySessionId: "session-preview",
       draft: "draft text",
       model: "m2",
       config: { model: "m2" },
@@ -47,6 +48,7 @@ test("saves and loads a chat roundtrip", async () => {
     assert.ok(loaded);
     assert.equal(loaded.id, "a");
     assert.equal(loaded.title, "Chat a");
+    assert.equal(loaded.historySessionId, "session-preview");
     assert.equal(loaded.createdAt, 1000);
     assert.equal(loaded.updatedAt, 2000);
     assert.equal(loaded.draft, "draft text");

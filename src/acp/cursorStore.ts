@@ -5,8 +5,10 @@
 // This file must NOT import vscode.
 
 import * as fs from "node:fs";
+import { promises as fsp } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { runDockerCapture } from "./containers";
 import { projectPathsFromText } from "./sessionList";
 
 export interface ContextCategory {
@@ -260,6 +262,78 @@ function stripUserQueryTags(text: string): string {
   return text;
 }
 
+interface CursorMessage {
+  role?: unknown;
+  content?: unknown;
+}
+
+function parseCursorMessage(data: Uint8Array): CursorMessage | undefined {
+  // Current Cursor stores keep messages as JSON blobs referenced from the root blob.
+  if (data.length === 0 || data[0] !== 0x7b) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(data).toString("utf8"));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as CursorMessage)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function textBlocks(content: unknown): string[] {
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  const out: string[] = [];
+  for (const block of content) {
+    if (block === null || typeof block !== "object") continue;
+    const candidate = block as { type?: unknown; text?: unknown };
+    if (candidate.type === "text" && typeof candidate.text === "string") out.push(candidate.text);
+  }
+  return out;
+}
+
+/** Attachments are appended after the prompt; the transcript shows only what the user typed. */
+function stripAcpContext(text: string): string {
+  const marker = "\nAdditional ACP context:";
+  const index = text.indexOf(marker);
+  return (index >= 0 ? text.slice(0, index) : text).trim();
+}
+
+/** The prompt is in <user_query>; the rest of a user message is injected context. */
+function userTextFromContent(content: unknown): string {
+  const chunks = textBlocks(content);
+  const queries: string[] = [];
+  for (const chunk of chunks) {
+    for (const match of chunk.matchAll(/<user_query>\s*([\s\S]*?)\s*<\/user_query>/g)) {
+      const text = stripAcpContext(match[1]);
+      if (text) queries.push(text);
+    }
+  }
+  if (queries.length > 0) return queries.join("\n\n");
+  const text = chunks.join("\n").trim();
+  if (!text) return "";
+  const stripped = text.replace(/^<timestamp>[\s\S]*?<\/timestamp>\s*/, "").trim();
+  if (/^<(user_info|agent_transcripts|rules|dynamic_tools|image_files|always_applied)/.test(stripped)) return "";
+  return stripAcpContext(stripped);
+}
+
+function assistantTextFromContent(content: unknown): { text: string; skipped: boolean } {
+  if (typeof content === "string") return { text: content.trim(), skipped: false };
+  if (!Array.isArray(content)) return { text: "", skipped: false };
+  const parts: string[] = [];
+  let skipped = false;
+  for (const block of content) {
+    if (block === null || typeof block !== "object") continue;
+    const candidate = block as { type?: unknown; text?: unknown };
+    if (candidate.type === "text" && typeof candidate.text === "string") {
+      if (candidate.text.trim()) parts.push(candidate.text);
+    } else if (candidate.type === "reasoning" || candidate.type === "tool-call") {
+      skipped = true;
+    }
+  }
+  return { text: parts.join("\n").trim(), skipped };
+}
+
 export interface CursorSessionTranscriptLine {
   role: "user" | "assistant";
   text: string;
@@ -340,7 +414,37 @@ export function readCursorSessionTranscript(
 
     const lines: CursorSessionTranscriptLine[] = [];
     let partial = false;
-    for (const turnId of bytesFields(rootFields, 8)) {
+    const pushAssistant = (text: string): void => {
+      const last = lines[lines.length - 1];
+      if (last?.role === "assistant") last.text += "\n\n" + text;
+      else lines.push({ role: "assistant", text });
+    };
+
+    // Current store: the root blob repeats message blob ids in field 1, each blob is JSON.
+    for (const messageId of bytesFields(rootFields, 1)) {
+      const data = blob(bytesToHex(messageId));
+      if (!data) {
+        partial = true;
+        continue;
+      }
+      const message = parseCursorMessage(data);
+      if (!message) continue;
+      if (message.role === "system") continue;
+      if (message.role === "user") {
+        const text = userTextFromContent(message.content);
+        if (text) lines.push({ role: "user", text });
+        else partial = true;
+      } else if (message.role === "assistant") {
+        const parsed = assistantTextFromContent(message.content);
+        if (parsed.text) pushAssistant(parsed.text);
+        if (parsed.skipped) partial = true;
+      } else {
+        partial = true;
+      }
+    }
+
+    // Older stores kept protobuf turns in field 8.
+    for (const turnId of lines.length === 0 ? bytesFields(rootFields, 8) : []) {
       const turnHex = bytesToHex(turnId);
       const turnData = blob(turnHex);
       if (!turnData) {
@@ -418,7 +522,7 @@ export function readCursorSessionTranscript(
           partial = true;
           continue;
         }
-        lines.push({ role: "assistant", text: assistantText });
+        pushAssistant(assistantText);
       }
     }
     if (lines.length === 0) return undefined;
@@ -431,5 +535,65 @@ export function readCursorSessionTranscript(
     } catch {
       // ignore
     }
+  }
+}
+
+export interface CursorSessionSnapshot {
+  transcript?: CursorSessionTranscript;
+  usage?: CursorContextUsage;
+}
+
+const CONTAINER_RE = /^[a-f0-9]{12,64}$/i;
+
+/**
+ * Read a Cursor session from a live Docker container that mounts the CLI config.
+ * The agent's own cid file identifies the container; copying the store lets us
+ * parse it without binding the session or keeping the ACP process for it.
+ */
+export async function readCursorSessionFromContainer(
+  sessionId: string,
+  containerId: string,
+): Promise<CursorSessionSnapshot | undefined> {
+  if (!/^[\w-]+$/.test(sessionId) || !CONTAINER_RE.test(containerId)) return undefined;
+  const found = await runDockerCapture([
+    "exec",
+    containerId,
+    "sh",
+    "-lc",
+    'for d in "$XDG_CONFIG_HOME" "$HOME/.config/cursor" "$HOME/.cursor"; do ' +
+      `[ -n "$d" ] && [ -f "$d/cursor/acp-sessions/${sessionId}/store.db" ] && echo "$d/cursor" && exit 0; ` +
+      `[ -n "$d" ] && [ -f "$d/acp-sessions/${sessionId}/store.db" ] && echo "$d" && exit 0; ` +
+      "done",
+  ]);
+  if (found.code !== 0) return undefined;
+  const configRoot = found.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.startsWith("/"));
+  if (!configRoot) return undefined;
+
+  const source = `${configRoot}/acp-sessions/${sessionId}`;
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "acp-cursor-"));
+  const targetDir = path.join(tempRoot, sessionId);
+  try {
+    await fsp.mkdir(targetDir, { recursive: true });
+    for (const name of ["store.db", "store.db-wal", "store.db-shm", "meta.json"]) {
+      await runDockerCapture(["cp", `${containerId}:${source}/${name}`, path.join(targetDir, name)], 20000);
+    }
+    if (!fs.existsSync(path.join(targetDir, "store.db"))) return undefined;
+    let transcript = readCursorSessionTranscript(sessionId, tempRoot);
+    let usage = readCursorContext(sessionId, tempRoot);
+    if (!transcript) {
+      // A copied WAL/SHM pair can be internally inconsistent; retry from the main file.
+      await fsp.rm(path.join(targetDir, "store.db-wal"), { force: true }).catch(() => undefined);
+      await fsp.rm(path.join(targetDir, "store.db-shm"), { force: true }).catch(() => undefined);
+      transcript = readCursorSessionTranscript(sessionId, tempRoot);
+      usage = usage ?? readCursorContext(sessionId, tempRoot);
+    }
+    return transcript || usage ? { transcript, usage } : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
   }
 }

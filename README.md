@@ -35,7 +35,7 @@ code --install-extension acp-chat-0.1.0.vsix
 - внутренние вкладки, каждая — отдельный чат и отдельная ACP-сессия;
 - запуск ACP через настраиваемую команду (`command`, `args`, `cwd`, `env`);
 - локальный запуск, Docker через wrapper-скрипт, VS Code Remote-SSH/Dev Container;
-- stdio JSON-RPC 2.0: `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`;
+- stdio JSON-RPC 2.0: `initialize`, `session/new`, `session/load`, `session/prompt`, `_session/steering`, `session/cancel`;
 - стандартный ACP v1: `session/update`, `session/request_permission`, `plan`, `configOptions`, `authenticate`;
 - стандартный `elicitation/create` в режимах `form` и `url` — вопросы агента прямо в чате;
 - стриминг текста, thinking, tool calls, tool output и плана;
@@ -193,7 +193,7 @@ set "CURSOR_MDM_SIGN_IN_POLICY_JSON={}"
 - Кнопки «+ File», «+ Selection», «+ Problem».
 - Выбор модели и config options — только из данных агента.
 - Черновик сохраняется на вкладку и не теряется при смене модели, настроек или перезагрузке окна.
-- Пока агент работает, `Enter` отправляет steering-сообщение в текущий ход: второй `session/prompt` доставляется агенту на ближайшей безопасной границе. `Ctrl+Enter` (`Cmd+Enter` на macOS) ставит сообщение в очередь. Если агент не принимает параллельный prompt, расширение автоматически переходит на очередь. Пока агент подключается, сообщения тоже встают в очередь.
+- Пока агент работает, `Enter` ставит сообщение в очередь: оно отправится после завершения текущего хода и никогда не прерывает его. `Ctrl+Enter` (`Cmd+Enter` на macOS) — явный steering в текущий ход через расширение `_session/steering`; сообщение вливается в живой ход без второго `session/prompt`. Steering доступен только если агент объявил расширение в `initialize` (`_meta.steering.supported`), иначе сообщение всё равно встаёт в очередь. Пока агент подключается, сообщения тоже встают в очередь.
 - Кольцо заполненности контекста рядом с кнопкой отправки; по клику — сколько токенов в контексте и из чего он состоит, сколько потрачено за чат (вход, выход, кэш), стоимость и число сжатий. Данные — из `usage_update` и `usage` в ответе на `session/prompt` (OpenCode). Cursor CLI их не присылает, поэтому для него объём и структура контекста читаются из его локальной сессии `~/.cursor/acp-sessions/<sessionId>/store.db` (только нативный CLI; расход токенов Cursor не сообщает).
 
 ### Табы
@@ -204,6 +204,7 @@ set "CURSOR_MDM_SIGN_IN_POLICY_JSON={}"
 - Название по умолчанию — первое сообщение пользователя, обрезанное; вручную можно изменить.
 - Вкладки и активная вкладка сохраняются на workspace.
 - История каждого чата сохраняется отдельно.
+- Сессия из меню истории открывается для чтения без привязки: транскрипт берётся из сохранённого чата, локального стора Cursor или из контейнера агента. Кнопка «Продолжить» привязывает сессию явно и показывает «Переподключить».
 
 ### Status bar
 
@@ -224,6 +225,7 @@ set "CURSOR_MDM_SIGN_IN_POLICY_JSON={}"
 Ядро клиента — стандартный ACP v1:
 
 - `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`;
+- `_session/steering` — pre-standard расширение для сообщения в текущий ход; включается, если агент объявил `_meta.steering.supported`;
 - `session/update` (текст, thinking, tool calls, plan);
 - `session/request_permission`;
 - `configOptions` и выбор модели из ответа агента;
@@ -267,6 +269,7 @@ Cursor-специфичные методы — опциональный слой
 - Если load не удался — notice и новая сессия; чат не ломается.
 - При ошибке авторизации — terminal-метод с кнопкой «Open Login Terminal» или `authenticate` для agent-метода. Если способов нет — notice «Authentication required» и предложение reconnect. Циклов retry нет.
 - `session/prompt` с content blocks: текст, цитаты выделения/проблемы, `resource_link` для файлов и папок.
+- `_session/steering` (pre-standard расширение) с `_meta.steering.idleBehavior = "promptRequired"` — сообщение в текущий ход без второго `session/prompt`. Если агент не рекламирует расширение, сообщение остаётся в очереди; `promptRequired`/`failed` возвращают его в голову очереди.
 - `session/cancel`; через 2 секунды, если прогон не завершился, процесс убивается.
 - Config options: выбранные значения сохраняются на вкладку и отправляются через `session/set_config_option`.
 - Модели: `session/set_model`, при `-32601` — fallback на config option `model`. Список моделей — только из ответа агента, без собственного каталога.

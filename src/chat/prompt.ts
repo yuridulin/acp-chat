@@ -1,5 +1,5 @@
-// Detection of agents that reject a concurrent session/prompt, and of
-// transient backend stream failures that should resume the same turn.
+// Detection of steering support failures and of transient backend stream
+// failures that should resume the same turn.
 
 /** How many times one user turn may continue after a dropped model stream. */
 export const MAX_STREAM_RETRIES = 3;
@@ -34,10 +34,10 @@ function errorDetail(value: unknown): string {
   }
 }
 
-/** The agent refused a steer because another prompt already owns the session. */
-export function isActivePromptError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err);
-  return /\b(?:session\s+)?already\s+has\s+(?:an?\s+)?active\s+(?:acp\s+)?prompt\b|\bprompt\s+(?:is\s+)?already\s+(?:in\s+progress|running|active)\b|\bactive\s+(?:acp\s+)?prompt\s+(?:already|in\s+progress|running)\b/i.test(
-    message,
-  );
+/** The agent does not serve the pre-standard `_session/steering` ACP extension. */
+export function isUnsupportedMethodError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | undefined)?.code;
+  if (code === -32601 || code === -32602) return true;
+  const message = errorDetail(err);
+  return /method\s+not\s+found|unknown\s+method|not\s+supported|unsupported/i.test(message);
 }

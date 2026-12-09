@@ -174,8 +174,12 @@ export interface WebviewState {
   usage?: UsageView | null;
   /** ACP session id when the tab is linked to agent history (may be offline until reconnect). */
   sessionId?: string | null;
+  /** Session shown read-only in this tab; set until the user explicitly resumes it. */
+  historySessionId?: string | null;
   /** Live ACP process is up and session is loaded. */
   agentConnected?: boolean;
+  /** The agent accepts `_session/steering`; Enter while running joins the live turn. */
+  steerSupported?: boolean;
   /** User must press Reconnect (bound session or process was stopped). */
   awaitingAgent?: boolean;
   /** Local workspace folders with forward slashes; used to show project-relative paths. */
@@ -195,7 +199,9 @@ export type HostMessage =
       status: ChatStatus;
       error?: string;
       agentConnected?: boolean;
+      steerSupported?: boolean;
       awaitingAgent?: boolean;
+      historySessionId?: string | null;
     }
   | { type: "context"; chatId: string; context: ContextItem[] }
   | { type: "config"; chatId: string; configOptions: ConfigOptionView[]; models: ModelView[]; currentModelId: string | null }
@@ -241,6 +247,7 @@ export type WebviewMessage =
   | { type: "restoreComposer"; chatId: string; text: string; context: ContextItem[] }
   | { type: "listSessions"; chatId: string; requestId: number; cursor?: string }
   | { type: "openSession"; chatId: string; sessionId: string }
+  | { type: "resumeHistory"; chatId: string }
   | { type: "draft"; chatId: string; text: string }
   | { type: "reconnect"; chatId: string }
   | { type: "copy"; text: string };

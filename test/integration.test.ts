@@ -18,11 +18,12 @@ interface Harness {
   closed: Promise<number | null>;
 }
 
-function createHarness(extraOnUpdate?: (update: SessionUpdate) => void): Harness {
+function createHarness(extraOnUpdate?: (update: SessionUpdate) => void, env?: Record<string, string>): Harness {
   const transport = new ChildProcessTransport({
     command: process.execPath,
     args: [agentPath],
     cwd: process.cwd(),
+    env,
   });
 
   const updates: SessionUpdate[] = [];
@@ -91,6 +92,68 @@ test("default prompt streams updates, answers elicitation and completes", { time
       .map(updateText)
       .join("");
     assert.ok(text.includes("chose bold"), "unexpected assistant text: " + text);
+  } finally {
+    await h.transport.kill();
+  }
+});
+
+async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const started = Date.now();
+  while (!check()) {
+    if (Date.now() - started > timeoutMs) throw new Error("timeout waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("a steering-capable agent takes a mid-turn message without a second prompt", { timeout: 20000 }, async () => {
+  const h = createHarness();
+  try {
+    await h.session.initialize();
+    assert.equal(h.session.steeringSupported, true);
+    await h.session.newSession();
+
+    const running = h.session.prompt(textPrompt("slow"));
+    await waitFor(() =>
+      h.updates.some(
+        (update) => update.sessionUpdate === "agent_message_chunk" && updateText(update).includes("slow start"),
+      ),
+    );
+
+    const steer = await h.session.steer(textPrompt("adjust"));
+    assert.equal(steer.outcome, "injected");
+
+    const result = await running;
+    assert.equal(result.stopReason, "end_turn");
+    const chunks = h.updates
+      .filter((update) => update.sessionUpdate === "agent_message_chunk")
+      .map(updateText);
+    const text = chunks.join("");
+    assert.ok(text.includes("steered: adjust."), "steer was not injected: " + text);
+    assert.ok(text.endsWith("tick 2. "), "the original turn did not finish: " + text);
+  } finally {
+    await h.transport.kill();
+  }
+});
+
+test("steering into an idle session leaves the message with the client", { timeout: 20000 }, async () => {
+  const h = createHarness();
+  try {
+    await h.session.initialize();
+    await h.session.newSession();
+
+    const steer = await h.session.steer(textPrompt("later"));
+    assert.equal(steer.outcome, "promptRequired");
+    assert.equal(h.updates.length, 0, "an idle steer must not start a turn");
+  } finally {
+    await h.transport.kill();
+  }
+});
+
+test("an agent without steering support is detected during initialize", { timeout: 20000 }, async () => {
+  const h = createHarness(undefined, { FAKE_AGENT_NO_STEERING: "1" });
+  try {
+    await h.session.initialize();
+    assert.equal(h.session.steeringSupported, false);
   } finally {
     await h.transport.kill();
   }

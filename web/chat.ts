@@ -53,6 +53,7 @@ export interface UiActions {
   restoreComposer(chatId: string, text: string, context: ContextItem[]): void;
   draft(chatId: string, text: string): void;
   reconnect(chatId: string): void;
+  resumeHistory(chatId: string): void;
   copy(text: string): void;
 }
 

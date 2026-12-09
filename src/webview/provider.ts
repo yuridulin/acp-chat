@@ -194,6 +194,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case "openSession":
         await this.manager.openListedSession(msg.chatId, msg.sessionId);
         return;
+      case "resumeHistory":
+        await this.manager.resumeHistory(msg.chatId);
+        return;
       case "searchFiles": {
         const files = await this.searchWorkspaceFiles(msg.query);
         this.broadcast({ type: "fileSearchResults", requestId: msg.requestId, files });

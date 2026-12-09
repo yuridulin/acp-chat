@@ -12,6 +12,7 @@ import {
   cursorStoreExists,
   readCursorContext,
   readCursorProjectPaths,
+  readCursorSessionFromContainer,
   readCursorSessionTranscript,
 } from "../acp/cursorStore";
 import {
@@ -61,7 +62,12 @@ import type {
 } from "../webview/protocol";
 import { configToView, modesToView, modelsToView } from "../webview/protocol";
 import type { CommandView } from "../webview/protocol";
-import { isActivePromptError, isRetriableStreamError, MAX_STREAM_RETRIES, STREAM_CONTINUE_TEXT } from "./prompt";
+import {
+  isRetriableStreamError,
+  isUnsupportedMethodError,
+  MAX_STREAM_RETRIES,
+  STREAM_CONTINUE_TEXT,
+} from "./prompt";
 import { buildAssistantTurnStats } from "./turnStats";
 import { ChatStore } from "./store";
 import type { StoredChat } from "./store";
@@ -138,11 +144,9 @@ interface ChatRuntime {
   ready?: boolean;
   /** A send is waiting for the agent to connect; later sends queue behind it. */
   connecting?: boolean;
-  /** Monotonic prompt generation; only the newest prompt settles the turn. */
+  /** Monotonic prompt generation; a response settles the turn only if it still owns it. */
   promptSeq?: number;
-  /** Concurrent prompts still outstanding while steering. */
-  activePrompts?: number;
-  /** The agent rejected a concurrent prompt; later sends go straight to the queue. */
+  /** The agent rejected `_session/steering`; later sends go straight to the queue. */
   steerUnsupported?: boolean;
   /** Feed tool item id -> prompt generation that created it; settled with that turn. */
   toolTurns?: Map<string, number>;
@@ -192,6 +196,9 @@ interface ChatEntry {
 
 interface LocalSessionHistory {
   partial: boolean;
+  title?: string;
+  items: ChatItem[];
+  usage?: UsageView;
 }
 
 interface ToolCallUpdate {
@@ -206,6 +213,7 @@ interface ToolCallUpdate {
 }
 
 type AssistantItem = Extract<ChatItem, { kind: "assistant" }>;
+type UserItem = Extract<ChatItem, { kind: "user" }>;
 type ThoughtItem = Extract<ChatItem, { kind: "thought" }>;
 type ToolItem = Extract<ChatItem, { kind: "tool" }>;
 type PlanItem = Extract<ChatItem, { kind: "plan" }>;
@@ -301,7 +309,9 @@ export class ChatManager {
         currentModeId: null,
         usage: null,
         sessionId: null,
+        historySessionId: null,
         agentConnected: false,
+        steerSupported: false,
         awaitingAgent: false,
         workspaceRoots: this.workspaceRoots(),
       };
@@ -328,7 +338,9 @@ export class ChatManager {
       currentModeId: runtime.modes?.currentModeId ?? null,
       usage: chat.usage ?? null,
       sessionId: chat.sessionId ?? null,
+      historySessionId: chat.historySessionId ?? null,
       agentConnected: this.agentConnected(runtime),
+      steerSupported: this.steeringSupported(runtime),
       awaitingAgent: runtime.awaitingAgent === true,
       workspaceRoots: this.workspaceRoots(),
     };
@@ -344,11 +356,15 @@ export class ChatManager {
     );
   }
 
+  private steeringSupported(runtime: ChatRuntime): boolean {
+    return runtime.steerUnsupported !== true && runtime.session?.steeringSupported === true;
+  }
+
   private workspaceRoots(): string[] {
     return this.opts.workspaceFolders().map((folder) => folder.replace(/\\/g, "/").replace(/\/+$/, ""));
   }
 
-  async createChat(agentId?: string, sessionId?: string, opts?: { connect?: boolean }): Promise<string> {
+  async createChat(agentId?: string, opts?: { connect?: boolean }): Promise<string> {
     const now = Date.now();
     const activeAgentId = this.activeId ? this.entries.get(this.activeId)?.chat.agentId : undefined;
     const defaultId = agentId ?? activeAgentId ?? this.defaultAgentId();
@@ -356,7 +372,6 @@ export class ChatManager {
       id: randomUUID(),
       title: "New chat",
       agentId: defaultId,
-      sessionId,
       createdAt: now,
       updatedAt: now,
       items: [],
@@ -366,7 +381,6 @@ export class ChatManager {
       config: {},
     };
     this.entries.set(chat.id, this.createEntry(chat));
-    this.rememberSession(chat.sessionId);
     this.activeId = chat.id;
     try {
       await this.opts.store.save(chat);
@@ -377,12 +391,6 @@ export class ChatManager {
     this.broadcastTabs();
     this.opts.broadcast({ type: "state", state: this.getState() });
     if (opts?.connect !== false) this.warmup(chat.id);
-    else if (sessionId) {
-      const newEntry = this.entries.get(chat.id)!;
-      const loaded = await this.loadLocalSessionHistory(newEntry, sessionId);
-      this.addNotice(newEntry.chat, this.sessionHistoryNotice(loaded), "info");
-      this.opts.broadcast({ type: "state", state: this.getState() });
-    }
     return chat.id;
   }
 
@@ -441,6 +449,9 @@ export class ChatManager {
     const entry = this.entries.get(id);
     if (!entry || entry.runtime.ready || entry.runtime.starting) return;
     if (entry.chat.sessionId) return;
+    // A transcript without a bound session is a read-only view; connect on send, not on open.
+    if (entry.chat.historySessionId) return;
+    if (entry.chat.items.some((item) => item.kind !== "notice")) return;
     void this.ensureRuntime(entry).catch(() => {
       if (this.entries.get(id) !== entry) return;
       if (!entry.runtime.ready && entry.runtime.status === "starting") {
@@ -471,10 +482,11 @@ export class ChatManager {
   }
 
   /**
-   * Sends a user message. While a turn is already running, the default is to
-   * steer it: a concurrent session/prompt that the agent absorbs at its next
-   * safe boundary. Agents that reject concurrent prompts fall back to the
-   * queue, and Ctrl+Enter queues explicitly.
+   * Sends a user message. While a turn is already running, the message is
+   * queued unless the caller explicitly asks to steer it. Steering uses the
+   * ACP `_session/steering` extension, which injects the message into the
+   * live turn; agents that do not advertise it still get the message queued,
+   * so sending never cancels the running turn.
    */
   async send(
     id: string,
@@ -485,17 +497,24 @@ export class ChatManager {
     const entry = this.entries.get(id);
     if (!entry || !text.trim()) return;
     const { chat, runtime } = entry;
-    const mode = opts.mode ?? "steer";
+    if (chat.historySessionId) {
+      // Sending starts a new session; the old one is no longer resumable from this tab.
+      chat.historySessionId = undefined;
+      this.broadcastStatus(id);
+    }
+    const mode = opts.mode ?? "queue";
     const running = runtime.status === "running" && !runtime.connecting;
     const canSteer =
       running &&
+      mode === "steer" &&
       runtime.steerUnsupported !== true &&
+      this.agentConnected(runtime) &&
+      runtime.session?.steeringSupported === true &&
       runtime.pendingQuestions.size === 0 &&
       runtime.pendingPermissions.size === 0;
-    const steering = canSteer && mode === "steer";
-    if (runtime.connecting || (running && !steering)) {
+    if (runtime.connecting || (running && !canSteer)) {
       // Queue: the agent is still connecting, a question/permission is open,
-      // the user asked for a sequential message, or this agent rejected steering.
+      // the user asked for a sequential message, or this agent cannot steer.
       const queuedContext = opts.frozenContext || context.length > 0 ? context : chat.context;
       runtime.queue.push({ id: randomUUID(), text, context: queuedContext.map((c) => ({ ...c })) });
       chat.context = [];
@@ -515,7 +534,7 @@ export class ChatManager {
 
     // Echo the message right away; connecting a cold agent can take seconds.
     const usedContext = opts.frozenContext || context.length > 0 ? context : chat.context;
-    const userItem: ChatItem = {
+    const userItem: UserItem = {
       kind: "user",
       id: randomUUID(),
       text,
@@ -555,19 +574,6 @@ export class ChatManager {
     }
     if (!session) return;
 
-    const wasRunning = runtime.status === "running";
-    const previousSeq = runtime.promptSeq ?? 0;
-    const turn = (runtime.promptSeq = previousSeq + 1);
-    if (!wasRunning) runtime.turnStartedAt = Date.now();
-    runtime.activePrompts = (runtime.activePrompts ?? 0) + 1;
-    if (!wasRunning) {
-      runtime.status = "running";
-      runtime.error = undefined;
-      this.broadcastStatus(id);
-    } else {
-      runtime.error = undefined;
-    }
-
     if (chat.title === "New chat") {
       const nextTitle = titleFromText(text);
       if (nextTitle !== chat.title) {
@@ -576,14 +582,50 @@ export class ChatManager {
       }
     }
 
+    if (canSteer && session) {
+      // The live prompt keeps ownership of the turn; this message is injected
+      // into it without a second session/prompt that agents treat as a cancel.
+      runtime.currentAssistantId = null;
+      runtime.currentThoughtId = null;
+      runtime.planItemId = null;
+      this.scheduleSave(entry);
+      const steerBlocks = this.buildPrompt(chat, text, usedContext);
+      try {
+        const result = await session.steer(steerBlocks);
+        if (this.entries.get(id) !== entry) return;
+        if (result.outcome === "promptRequired" || result.outcome === "failed") {
+          this.requeueSteer(entry, userItem, usedContext, result.outcome);
+        }
+      } catch (err) {
+        if (this.entries.get(id) !== entry) return;
+        const unsupported = isUnsupportedMethodError(err);
+        if (unsupported) {
+          runtime.steerUnsupported = true;
+          this.broadcastStatus(id);
+        }
+        logger.info("Steering failed, queueing the message: " + errorMessage(err));
+        this.requeueSteer(entry, userItem, usedContext, unsupported ? "unsupported" : "error");
+      }
+      return;
+    }
+
+    const wasRunning = runtime.status === "running";
+    const previousSeq = runtime.promptSeq ?? 0;
+    const turn = (runtime.promptSeq = previousSeq + 1);
+    if (!wasRunning) runtime.turnStartedAt = Date.now();
+    if (!wasRunning) {
+      runtime.status = "running";
+      runtime.error = undefined;
+      this.broadcastStatus(id);
+    } else {
+      runtime.error = undefined;
+    }
+
     runtime.currentAssistantId = null;
     runtime.currentThoughtId = null;
     runtime.planItemId = null;
     this.scheduleSave(entry);
 
-    const settlePrompt = (): void => {
-      runtime.activePrompts = Math.max(0, (runtime.activePrompts ?? 1) - 1);
-    };
     const blocks = this.buildPrompt(chat, text, usedContext);
     const continueBlocks: ContentBlock[] = [{ type: "text", text: STREAM_CONTINUE_TEXT }];
     let streamRetries = 0;
@@ -614,9 +656,8 @@ export class ChatManager {
         logger.info("Retriable stream error; continuing the turn");
         promptBlocks = continueBlocks;
       }
-      settlePrompt();
       if (this.entries.get(id) !== entry) return;
-      // A newer steer owns the merged turn; its response settles the run.
+      // A reconnect/kill invalidated this prompt; its turn is already settled.
       if (runtime.promptSeq !== turn) {
         this.failTurnTools(entry, turn);
         return;
@@ -632,37 +673,12 @@ export class ChatManager {
       this.resetIdleTimer(entry);
       this.processQueue(id);
     } catch (err) {
-      settlePrompt();
       if (this.entries.get(id) !== entry) return;
       if (runtime.promptSeq !== turn) {
         this.failTurnTools(entry, turn);
         return;
       }
       this.failTurnTools(entry, turn);
-      if (steering && isActivePromptError(err)) {
-        // The agent cannot take a concurrent prompt. Put the message back in
-        // the queue and let the still-running turn finish normally.
-        runtime.steerUnsupported = true;
-        runtime.promptSeq = previousSeq;
-        chat.items = chat.items.filter((item) => item.id !== userItem.id);
-        this.opts.broadcast({ type: "itemRemoved", chatId: id, id: userItem.id });
-        runtime.queue.unshift({ id: randomUUID(), text, context: usedContext.map((c) => ({ ...c })) });
-        this.broadcastQueue(id);
-        this.addNotice(
-          chat,
-          "Агент не поддерживает steering — сообщение встанет в очередь и отправится после текущего хода.",
-          "info",
-        );
-        if ((runtime.activePrompts ?? 0) === 0) {
-          runtime.status = "idle";
-          runtime.error = undefined;
-          this.broadcastStatus(id);
-          await this.flushSave(entry);
-          this.resetIdleTimer(entry);
-          this.processQueue(id);
-        }
-        return;
-      }
       if (isAuthError(err)) {
         runtime.status = "idle";
         runtime.error = undefined;
@@ -677,6 +693,38 @@ export class ChatManager {
         runtime.cancelTimer = undefined;
       }
     }
+  }
+
+  /**
+   * A steer the agent did not take goes back to the head of the queue. The
+   * echoed user item is removed so it is not shown twice when it is sent later.
+   */
+  private requeueSteer(
+    entry: ChatEntry,
+    userItem: UserItem,
+    context: ContextItem[],
+    reason: "promptRequired" | "failed" | "unsupported" | "error",
+  ): void {
+    const { chat, runtime } = entry;
+    chat.items = chat.items.filter((item) => item.id !== userItem.id);
+    this.opts.broadcast({ type: "itemRemoved", chatId: chat.id, id: userItem.id });
+    runtime.queue.unshift({
+      id: randomUUID(),
+      text: userItem.text,
+      context: context.map((c) => ({ ...c })),
+    });
+    this.broadcastQueue(chat.id);
+    this.addNotice(
+      chat,
+      reason === "promptRequired"
+        ? "Текущий ход уже завершается — сообщение отправится следующим."
+        : reason === "unsupported"
+          ? "Агент не поддерживает steering — сообщение встанет в очередь и отправится после текущего хода."
+          : "Не удалось передать сообщение в текущий ход — оно встанет в очередь и отправится после текущего хода.",
+      "info",
+    );
+    this.scheduleSave(entry);
+    if (runtime.status !== "running") this.processQueue(chat.id);
   }
 
   async cancel(id: string, opts: { restoreDraft?: boolean } = {}): Promise<void> {
@@ -710,6 +758,12 @@ export class ChatManager {
   async reconnect(id: string): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry) return;
+    if (entry.chat.historySessionId) {
+      // Reconnect on a read-only history tab means "resume this session".
+      entry.chat.sessionId = entry.chat.historySessionId;
+      entry.chat.historySessionId = undefined;
+      this.rememberSession(entry.chat.sessionId);
+    }
     await this.killRuntime(entry);
     this.clearOnlyNoticeItems(entry);
     entry.runtime.status = "idle";
@@ -736,6 +790,7 @@ export class ChatManager {
     entry.chat.agentId = target.id;
     if (changed) {
       entry.chat.sessionId = undefined;
+      entry.chat.historySessionId = undefined;
       entry.chat.usage = undefined;
       entry.runtime.agentUsage = false;
       entry.chat.model = this.rememberedModel(target.id);
@@ -914,7 +969,7 @@ export class ChatManager {
     this.broadcastQueue(id);
   }
 
-  /** "Сейчас": deliver a queued message into the running turn, or start it now. */
+  /** "Сейчас": steer a queued message into the running turn, or start it now. */
   steerQueueItem(id: string, queueId: string): void {
     const entry = this.entries.get(id);
     if (!entry) return;
@@ -926,6 +981,8 @@ export class ChatManager {
     const canSteer =
       running &&
       runtime.steerUnsupported !== true &&
+      this.agentConnected(runtime) &&
+      runtime.session?.steeringSupported === true &&
       runtime.pendingQuestions.size === 0 &&
       runtime.pendingPermissions.size === 0;
     if (runtime.connecting || (running && runtime.pendingQuestions.size > 0) || (running && runtime.pendingPermissions.size > 0)) {
@@ -934,12 +991,11 @@ export class ChatManager {
       this.broadcastQueue(id);
       return;
     }
-    if (running && runtime.steerUnsupported === true) {
-      // The agent cannot take a concurrent prompt: stop the current turn and
-      // let the queue send this message next.
+    if (running && !canSteer) {
+      // A second session/prompt would cancel the live turn; the message waits.
       runtime.queue.unshift(item);
       this.broadcastQueue(id);
-      void this.cancel(id, { restoreDraft: false });
+      this.addNotice(entry.chat, "Агент не поддерживает steering — сообщение отправится после текущего хода.", "info");
       return;
     }
     this.broadcastQueue(id);
@@ -1077,7 +1133,6 @@ export class ChatManager {
       runtime: {
         status: "idle",
         promptSeq: 0,
-        activePrompts: 0,
         toolTurns: new Map(),
         pendingQuestions: new Map(),
         pendingPermissions: new Map(),
@@ -1257,7 +1312,6 @@ export class ChatManager {
     runtime.status = "starting";
     runtime.error = undefined;
     runtime.steerUnsupported = false;
-    runtime.activePrompts = 0;
     runtime.stderrTail = [];
     runtime.spawnError = undefined;
     runtime.exitCode = undefined;
@@ -1448,7 +1502,6 @@ export class ChatManager {
   /** Pending prompt responses no longer own the run after the session is gone. */
   private invalidatePrompts(runtime: ChatRuntime): void {
     runtime.promptSeq = (runtime.promptSeq ?? 0) + 1;
-    runtime.activePrompts = 0;
   }
 
   private async killRuntime(entry: ChatEntry): Promise<void> {
@@ -2175,36 +2228,68 @@ export class ChatManager {
   }
 
   async openListedSession(chatId: string, sessionId: string): Promise<void> {
-    const entry = this.entries.get(chatId);
-    if (!entry) return;
-    const hasUser = entry.chat.items.some((item) => item.kind === "user");
+    const source = this.entries.get(chatId);
+    if (!source) return;
+    const containerId = await this.runtimeContainerId(source);
+    const history = await this.loadLocalSessionHistory(sessionId, chatId, containerId);
+    const hasUser = source.chat.items.some((item) => item.kind === "user");
+    let target = source;
     if (hasUser) {
-      await this.createChat(entry.chat.agentId, sessionId, { connect: false });
-      return;
+      const id = await this.createChat(source.chat.agentId, { connect: false });
+      target = this.entries.get(id)!;
+    } else {
+      await this.killRuntime(source);
+      this.clearOnlyNoticeItems(source);
+      source.chat.items = [];
     }
-    await this.killRuntime(entry);
-    entry.chat.sessionId = sessionId;
+
+    // History is opened read-only: the tab keeps no bound session until the user resumes it.
+    target.chat.sessionId = undefined;
+    target.chat.historySessionId = sessionId;
+    target.chat.items = history?.items ?? [];
+    target.chat.usage = history?.usage;
+    target.chat.updatedAt = Date.now();
+    target.runtime.agentUsage = false;
+    target.runtime.status = "idle";
+    target.runtime.error = undefined;
+    target.runtime.awaitingAgent = false;
+    const firstUser = target.chat.items.find((item) => item.kind === "user");
+    const historyTitle = history?.title?.trim();
+    if (historyTitle && historyTitle !== "New chat") target.chat.title = historyTitle;
+    else if (firstUser && firstUser.kind === "user") target.chat.title = titleFromText(firstUser.text);
     this.rememberSession(sessionId);
+    this.failStaleTools(target.chat);
+    this.scheduleSave(target);
+    this.broadcastTabs();
+    this.opts.broadcast({ type: "state", state: this.getState() });
+    this.addNotice(target.chat, this.sessionHistoryNotice(history), history ? "info" : "error");
+  }
+
+  /** Bind the read-only history tab to its session so the user can reconnect and continue. */
+  async resumeHistory(chatId: string): Promise<void> {
+    const entry = this.entries.get(chatId);
+    const sessionId = entry?.chat.historySessionId;
+    if (!entry || !sessionId) return;
+    await this.killRuntime(entry);
+    entry.chat.historySessionId = undefined;
+    entry.chat.sessionId = sessionId;
     entry.chat.usage = undefined;
     entry.runtime.agentUsage = false;
     entry.runtime.status = "idle";
     entry.runtime.error = undefined;
     entry.runtime.awaitingAgent = true;
-    const loaded = await this.loadLocalSessionHistory(entry, sessionId);
-    if (!loaded) {
-      entry.chat.items = [];
-    }
+    this.rememberSession(sessionId);
     this.scheduleSave(entry);
     this.opts.broadcast({ type: "state", state: this.getState() });
-    this.addNotice(entry.chat, this.sessionHistoryNotice(loaded), "info");
+    this.addNotice(entry.chat, "Сессия привязана. Нажмите «Переподключить», чтобы продолжить.", "info");
   }
 
-  private sessionHistoryNotice(loaded: LocalSessionHistory | false): string {
-    if (!loaded) {
-      return "Сессия привязана. Нажмите «Переподключить», чтобы загрузить историю у агента.";
+  private sessionHistoryNotice(history: LocalSessionHistory | undefined): string {
+    if (!history) {
+      return "Не удалось прочитать историю сессии локально. Нажмите «Продолжить», чтобы загрузить её у агента.";
     }
-    const base = "История загружена для просмотра. Нажмите «Переподключить», чтобы продолжить диалог.";
-    if (loaded.partial) {
+    const base = "История сессии (просмотр). Нажмите «Продолжить», чтобы вернуться в неё, или отправьте сообщение, чтобы начать новую.";
+    if (history.partial) {
       return base + " Показаны только сообщения пользователя и ассистента.";
     }
     return base;
@@ -2214,44 +2299,69 @@ export class ChatManager {
     return JSON.parse(JSON.stringify(items)) as ChatItem[];
   }
 
-  private async loadLocalSessionHistory(entry: ChatEntry, sessionId: string): Promise<LocalSessionHistory | false> {
+  private async runtimeContainerId(entry: ChatEntry): Promise<string | undefined> {
+    const cidFile = entry.runtime.cidFile;
+    if (!cidFile) return undefined;
+    try {
+      const id = (await fs.readFile(cidFile, "utf8")).trim();
+      return /^[a-f0-9]{12,64}$/i.test(id) ? id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async loadLocalSessionHistory(
+    sessionId: string,
+    excludeChatId: string,
+    containerId?: string,
+  ): Promise<LocalSessionHistory | undefined> {
     let best: StoredChat | null = null;
     for (const other of this.entries.values()) {
-      if (other.chat.id === entry.chat.id) continue;
+      if (other.chat.id === excludeChatId) continue;
       if (other.chat.sessionId !== sessionId || other.chat.items.length === 0) continue;
       if (!best || other.chat.items.length > best.items.length) best = other.chat;
     }
     if (!best) best = await this.opts.store.findBySessionId(sessionId);
 
     if (best) {
-      entry.chat.items = this.cloneChatItems(best.items);
-      entry.chat.title = best.title;
-      entry.chat.usage = best.usage;
-      this.failStaleTools(entry.chat);
-      const firstUser = entry.chat.items.find((item) => item.kind === "user");
-      if (firstUser && firstUser.kind === "user" && (entry.chat.title === "New chat" || !entry.chat.title.trim())) {
-        entry.chat.title = titleFromText(firstUser.text);
-      }
-      this.scheduleSave(entry);
-      return { partial: false };
+      return {
+        partial: false,
+        title: best.title,
+        items: this.cloneChatItems(best.items),
+        usage: best.usage,
+      };
     }
 
-    const transcript = readCursorSessionTranscript(sessionId);
-    if (!transcript || transcript.lines.length === 0) return false;
+    let transcript = readCursorSessionTranscript(sessionId);
+    let usage = readCursorContext(sessionId);
+    if (!transcript && containerId) {
+      const snapshot = await readCursorSessionFromContainer(sessionId, containerId);
+      transcript = snapshot?.transcript;
+      usage = usage ?? snapshot?.usage;
+    }
+    if (!transcript || transcript.lines.length === 0) return undefined;
 
-    entry.chat.items = transcript.lines.map((line) =>
+    const items: ChatItem[] = transcript.lines.map((line) =>
       line.role === "user"
         ? { kind: "user", id: randomUUID(), text: line.text, context: [] }
         : { kind: "assistant", id: randomUUID(), text: line.text },
     );
-    if (transcript.title) entry.chat.title = transcript.title;
-    else {
-      const firstUser = transcript.lines.find((line) => line.role === "user");
-      if (firstUser) entry.chat.title = titleFromText(firstUser.text);
-    }
-    this.refreshCursorUsage(entry);
-    this.scheduleSave(entry);
-    return { partial: transcript.partial };
+    const firstUser = transcript.lines.find((line) => line.role === "user");
+    return {
+      partial: transcript.partial,
+      title: transcript.title ?? (firstUser ? titleFromText(firstUser.text) : undefined),
+      items,
+      usage: usage
+        ? {
+            used: usage.used,
+            size: usage.size,
+            categories: usage.categories,
+            messages: usage.messages,
+            compactions: 0,
+            source: "cursor-store",
+          }
+        : undefined,
+    };
   }
 
   private handleQuestion(entry: ChatEntry, pending: PendingQuestion): Promise<QuestionAnswer> {
@@ -2436,7 +2546,9 @@ export class ChatManager {
       status: entry.runtime.status,
       error: entry.runtime.error,
       agentConnected: this.agentConnected(entry.runtime),
+      steerSupported: this.steeringSupported(entry.runtime),
       awaitingAgent: entry.runtime.awaitingAgent === true,
+      historySessionId: entry.chat.historySessionId ?? null,
     });
     this.broadcastTabs();
   }

@@ -10,6 +10,8 @@ let nextRequestId = 1000;
 const pending = new Map();
 let cancelPrompt = null;
 let compactionCapable = false;
+// Running prompt on this single-session agent, used by _session/steering.
+let activePrompt = null;
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
@@ -89,6 +91,31 @@ async function handlePrompt(msg) {
 
   if (text === "stress") {
     await stressRun(sessionId);
+    respond(id, { stopReason: "end_turn" });
+    return;
+  }
+
+  if (text === "slow") {
+    update(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "slow start. " },
+    });
+    for (let i = 0; i < 3; i++) {
+      await sleep(80);
+      if (activePrompt) {
+        while (activePrompt.steers.length > 0) {
+          const steer = activePrompt.steers.shift();
+          update(sessionId, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "steered: " + steer + ". " },
+          });
+        }
+      }
+      update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "tick " + i + ". " },
+      });
+    }
     respond(id, { stopReason: "end_turn" });
     return;
   }
@@ -235,6 +262,7 @@ async function handleRequest(msg) {
           promptCapabilities: { embeddedContext: true },
         },
         authMethods: [],
+        ...(process.env.FAKE_AGENT_NO_STEERING === "1" ? {} : { _meta: { steering: { supported: true } } }),
       });
       return;
     case "session/new":
@@ -272,8 +300,27 @@ async function handleRequest(msg) {
       respond(msg.id, {});
       return;
     case "session/prompt":
-      await handlePrompt(msg);
+      activePrompt = { sessionId, steers: [] };
+      try {
+        await handlePrompt(msg);
+      } finally {
+        activePrompt = null;
+      }
       return;
+    case "_session/steering": {
+      const idleBehavior = params._meta && params._meta.steering && params._meta.steering.idleBehavior;
+      if (idleBehavior !== "promptRequired") {
+        fail(msg.id, -32602, "invalid params");
+        return;
+      }
+      if (activePrompt && activePrompt.sessionId === sessionId) {
+        activePrompt.steers.push(promptText(params));
+        respond(msg.id, { outcome: "injected" });
+      } else {
+        respond(msg.id, { outcome: "promptRequired", reason: "noRunningTurn" });
+      }
+      return;
+    }
     default:
       fail(msg.id, -32601, "Method not found: " + method);
       return;

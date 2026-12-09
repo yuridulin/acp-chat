@@ -81,6 +81,7 @@ const actions: UiActions = {
   restoreComposer: (chatId, text, context) => post({ type: "restoreComposer", chatId, text, context }),
   draft: (chatId, text) => post({ type: "draft", chatId, text }),
   reconnect: (chatId) => post({ type: "reconnect", chatId }),
+  resumeHistory: (chatId) => post({ type: "resumeHistory", chatId }),
   copy: (text) => post({ type: "copy", text }),
 };
 
@@ -292,7 +293,9 @@ function apply(message: HostMessage): void {
         state.status = message.status;
         state.error = message.error;
         if (message.agentConnected !== undefined) state.agentConnected = message.agentConnected;
+        if (message.steerSupported !== undefined) state.steerSupported = message.steerSupported;
         if (message.awaitingAgent !== undefined) state.awaitingAgent = message.awaitingAgent;
+        if (message.historySessionId !== undefined) state.historySessionId = message.historySessionId;
         if (message.status !== "running") settleStreaming(view.transcript);
         if (state.items.length === 0) {
           renderList(view.transcript, state.items, actions, {

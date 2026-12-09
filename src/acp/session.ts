@@ -20,6 +20,7 @@ import type {
   SessionModes,
   SessionModels,
   SessionUpdate,
+  SteeringResponse,
   ToolKind,
 } from "./types";
 import { PROTOCOL_VERSION } from "./types";
@@ -78,6 +79,8 @@ export class AcpSession {
   sessionId: string | null = null;
   agentCapabilities: AgentCapabilities | undefined;
   authMethods: AuthMethod[] = [];
+  /** The agent serves the `_session/steering` extension (advertised in initialize `_meta`). */
+  steeringSupported = false;
 
   constructor(private readonly client: AcpClient, private readonly opts: SessionOptions) {
     this.client.setRequestHandler((method, params) => this.handleAgentRequest(method, params));
@@ -113,6 +116,9 @@ export class AcpSession {
     }
     this.agentCapabilities = response.agentCapabilities;
     this.authMethods = response.authMethods ?? [];
+    const steering = response._meta?.steering;
+    this.steeringSupported =
+      typeof steering === "object" && steering !== null && (steering as { supported?: unknown }).supported === true;
     return response;
   }
 
@@ -168,6 +174,22 @@ export class AcpSession {
   async prompt(blocks: ContentBlock[]): Promise<PromptResponse> {
     const sessionId = this.requireSessionId();
     return this.client.request<PromptResponse>("session/prompt", { sessionId, prompt: blocks });
+  }
+
+  /**
+   * Adds content to the turn already running on this session without starting a
+   * second `session/prompt` (which would cancel or be rejected by most agents).
+   * `idleBehavior: promptRequired` makes the agent leave the input with us when
+   * the turn finishes before it can take it.
+   */
+  async steer(blocks: ContentBlock[]): Promise<SteeringResponse> {
+    const sessionId = this.requireSessionId();
+    const result = await this.client.request<SteeringResponse | null>("_session/steering", {
+      sessionId,
+      prompt: blocks,
+      _meta: { steering: { idleBehavior: "promptRequired" } },
+    });
+    return result ?? {};
   }
 
   async cancel(): Promise<void> {

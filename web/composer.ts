@@ -50,6 +50,7 @@ interface ComposerRefs {
   slashHint: string;
   slashName: string;
   reconnect: HTMLButtonElement;
+  resume: HTMLButtonElement;
   settingsBtn: HTMLButtonElement;
   draftTimer: number | null;
   lastChatId: string | null;
@@ -125,7 +126,9 @@ export function renderComposer(
   const idlePlaceholder = refs.slashHint !== "" ? refs.slashHint : "Опишите задачу… (@ для файлов)";
   refs.textarea.placeholder =
     state.status === "running"
-      ? "Добавить уточнение…"
+      ? state.steerSupported === true
+        ? "В очередь — Enter, в текущий ход — Ctrl+Enter…"
+        : "Сообщение встанет в очередь после текущего хода…"
       : state.status === "starting"
         ? "Подключение… можно уже писать задачу"
         : idlePlaceholder;
@@ -139,11 +142,18 @@ export function renderComposer(
   paintUsageButton(refs.usage, state.usage);
 
   const needsReconnect =
+    state.historySessionId == null &&
     state.status !== "running" &&
     state.status !== "starting" &&
     (state.status === "error" || state.awaitingAgent === true);
   refs.reconnect.hidden = !needsReconnect;
   refs.reconnect.title = state.error ?? "Переподключиться к агенту";
+  refs.resume.hidden = !(
+    state.historySessionId != null &&
+    state.historySessionId !== "" &&
+    state.status !== "running" &&
+    state.status !== "starting"
+  );
   refs.settingsBtn.hidden = state.status !== "error";
   refs.lastChatId = state.activeId;
 }
@@ -185,6 +195,12 @@ function ensure(container: HTMLElement): ComposerRefs {
   reconnect.textContent = "Переподключить";
   reconnect.hidden = true;
 
+  const resume = element("button", "btn btn-sm");
+  resume.type = "button";
+  resume.textContent = "Продолжить";
+  resume.title = "Привязать сессию и продолжить диалог";
+  resume.hidden = true;
+
   const settingsBtn = element("button", "btn btn-sm");
   settingsBtn.type = "button";
   settingsBtn.textContent = "Настроить";
@@ -204,7 +220,7 @@ function ensure(container: HTMLElement): ComposerRefs {
   stop.setAttribute("aria-label", "Остановить");
   stop.append(icon("stop"));
 
-  right.append(usage, attach, settingsBtn, reconnect, send, stop);
+  right.append(usage, attach, settingsBtn, resume, reconnect, send, stop);
   toolbar.append(left, right);
   box.append(chips, textarea, toolbar);
 
@@ -234,6 +250,7 @@ function ensure(container: HTMLElement): ComposerRefs {
     slashHint: "",
     slashName: "",
     reconnect,
+    resume,
     settingsBtn,
     draftTimer: null,
     lastChatId: null,
@@ -333,11 +350,15 @@ function ensure(container: HTMLElement): ComposerRefs {
 
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     event.preventDefault();
-    const queue = refs.status === "running" && (event.ctrlKey || event.metaKey);
-    doSend(refs, queue ? "queue" : "steer");
+    // While running, Enter waits for the turn to finish. Ctrl/Cmd+Enter is the
+    // explicit mid-turn steer; the agent host falls back to the queue if it
+    // does not support `_session/steering`.
+    const steer = refs.status === "running" && (event.ctrlKey || event.metaKey);
+    doSend(refs, steer ? "steer" : "queue");
   });
 
   send.addEventListener("click", () => doSend(refs));
+  resume.addEventListener("click", () => refs.actions?.resumeHistory(refs.chatId));
   reconnect.addEventListener("click", () => refs.actions?.reconnect(refs.chatId));
   settingsBtn.addEventListener("click", () => refs.actions?.openSettings());
 
@@ -1507,7 +1528,7 @@ function scheduleDraft(refs: ComposerRefs): void {
   }, DRAFT_DELAY);
 }
 
-function doSend(refs: ComposerRefs, mode: SendMode = "steer"): void {
+function doSend(refs: ComposerRefs, mode: SendMode = "queue"): void {
   const text = refs.textarea.value.trim();
   if (refs.chatId === "" || text === "") return;
 
@@ -1535,7 +1556,9 @@ function syncSend(refs: ComposerRefs): void {
   refs.send.dataset.state = hasText ? "ready" : "idle";
   refs.send.hidden = running && !hasText;
   const label = running
-    ? "Направить в текущий ход (Enter) · в очередь (Ctrl+Enter)"
+    ? refs.state?.steerSupported === true
+      ? "В очередь (Enter) · в текущий ход (Ctrl+Enter)"
+      : "В очередь (Enter) · после текущего хода"
     : "Отправить (Enter)";
   refs.send.title = label;
   refs.send.setAttribute("aria-label", label);
@@ -1605,15 +1628,21 @@ function renderQueue(refs: ComposerRefs): void {
     edit.type = "button";
     edit.textContent = "Править";
     edit.addEventListener("click", () => refs.actions?.editQueue(refs.chatId, item.id));
-    const now = element("button", "chat-queue-action");
-    now.type = "button";
-    now.textContent = "Сейчас";
-    now.addEventListener("click", () => refs.actions?.steerQueue(refs.chatId, item.id));
     const remove = element("button", "chat-queue-action");
     remove.type = "button";
     remove.textContent = "Удалить";
     remove.addEventListener("click", () => refs.actions?.removeQueue(refs.chatId, item.id));
-    row.append(edit, now, remove);
+    // "Сейчас" only while idle or when the agent can take a mid-turn steer:
+    // a second prompt into a live turn would cancel it.
+    if (refs.status !== "running" || refs.state?.steerSupported === true) {
+      const now = element("button", "chat-queue-action");
+      now.type = "button";
+      now.textContent = "Сейчас";
+      now.addEventListener("click", () => refs.actions?.steerQueue(refs.chatId, item.id));
+      row.append(edit, now, remove);
+    } else {
+      row.append(edit, remove);
+    }
     refs.queueHost.append(row);
   }
   const clear = element("button", "chat-queue-clear");

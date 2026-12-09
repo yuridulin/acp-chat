@@ -87,6 +87,13 @@ export interface InitializeResponse {
   authMethods?: AuthMethod[];
   _meta?: Record<string, unknown>;
 }
+
+/** `_session/steering` outcome (pre-standard ACP extension advertised in initialize `_meta`). */
+export interface SteeringResponse {
+  outcome?: "injected" | "startedNewTurn" | "promptRequired" | "failed";
+  reason?: string;
+  messageId?: string;
+}
 export interface SessionInfoResponse {
   sessionId?: string;
   models?: SessionModels | null;
