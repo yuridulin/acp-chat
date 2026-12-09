@@ -357,7 +357,7 @@
         },
         "acpChat.idleTimeoutMinutes": {
           "type": "number",
-          "default": 20,
+          "default": 60,
           "description": "Stop the ACP process after this many idle minutes. Session id is kept for reload."
         },
         "acpChat.maxActiveProcesses": {

@@ -76,7 +76,7 @@ function getSettings(): ManagerSettings {
       hostAddress: config.get<string>("hostBash.hostAddress", "host.docker.internal"),
       defaultTimeoutMs: config.get<number>("hostBash.defaultTimeoutMs", 120000),
     },
-    idleTimeoutMinutes: config.get<number>("idleTimeoutMinutes", 20),
+    idleTimeoutMinutes: config.get<number>("idleTimeoutMinutes", 60),
     maxActiveProcesses: config.get<number>("maxActiveProcesses", 3),
     permissionMode: config.get<"auto" | "readOnly" | "ask">("permissionMode", "auto"),
     logProtocol: config.get<boolean>("logProtocol", false),

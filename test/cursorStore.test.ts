@@ -3,7 +3,13 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { cursorConfigDir, latestRootBlobId, parseRootBlob, readCursorContext } from "../src/acp/cursorStore";
+import {
+  cursorConfigDir,
+  latestRootBlobId,
+  parseRootBlob,
+  readCursorContext,
+  readCursorSessionTranscript,
+} from "../src/acp/cursorStore";
 
 function varint(value: number): number[] {
   const out: number[] = [];
@@ -89,6 +95,75 @@ test("readCursorContext reads the latest root blob from a session store", { skip
   assert.equal(usage?.categories.find((c) => c.id === "summarized_conversation")?.tokens, 800);
   assert.equal(readCursorContext("missing", root), undefined);
   assert.equal(readCursorContext("../escape", root), undefined);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function blobId(seed: number): Uint8Array {
+  const id = new Uint8Array(32);
+  id[31] = seed;
+  return id;
+}
+
+function insertBlob(
+  db: { prepare(sql: string): { run(...a: unknown[]): unknown } },
+  id: Uint8Array,
+  data: Uint8Array,
+): void {
+  db.prepare("insert into blobs values (?, ?)").run(Buffer.from(id).toString("hex"), data);
+}
+
+test("readCursorSessionTranscript reads user and assistant text", { skip: sqlite === null }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-transcript-"));
+  const sessionId = "9a4b9a55-4aab-4a81-bcce-3132d90314d0";
+  fs.mkdirSync(path.join(root, sessionId));
+  const userId = blobId(1);
+  const assistantId = blobId(2);
+  const stepId = blobId(3);
+  const agentTurnId = blobId(4);
+  const turnId = blobId(5);
+  const rootId = blobId(6);
+  const db = new sqlite!.DatabaseSync(path.join(root, sessionId, "store.db"));
+  db.exec("create table blobs (id text primary key, data blob); create table meta (key text primary key, value text);");
+  insertBlob(db, userId, Uint8Array.from(str(1, "Привет из прошлой сессии")));
+  insertBlob(db, assistantId, Uint8Array.from(str(1, "Ответ ассистента")));
+  insertBlob(db, stepId, Uint8Array.from(bytes(1, [...assistantId])));
+  insertBlob(db, agentTurnId, Uint8Array.from([...bytes(1, [...userId]), ...bytes(2, [...stepId])]));
+  insertBlob(db, turnId, Uint8Array.from(bytes(1, [...agentTurnId])));
+  insertBlob(db, rootId, Uint8Array.from(bytes(8, [...turnId])));
+  const meta = JSON.stringify({ agentId: sessionId, latestRootBlobId: Buffer.from(rootId).toString("hex"), name: "Тестовый чат" });
+  db.prepare("insert into meta values (?, ?)").run("0", Buffer.from(meta).toString("hex"));
+  db.close();
+
+  const transcript = readCursorSessionTranscript(sessionId, root);
+  assert.deepEqual(transcript?.lines, [
+    { role: "user", text: "Привет из прошлой сессии" },
+    { role: "assistant", text: "Ответ ассистента" },
+  ]);
+  assert.equal(transcript?.title, "Тестовый чат");
+  assert.equal(transcript?.partial, false);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("readCursorSessionTranscript strips user_query tags", { skip: sqlite === null }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-transcript-"));
+  const sessionId = "11111111-2222-3333-4444-555555555555";
+  fs.mkdirSync(path.join(root, sessionId));
+  const userId = blobId(11);
+  const agentTurnId = blobId(12);
+  const turnId = blobId(13);
+  const rootId = blobId(14);
+  const db = new sqlite!.DatabaseSync(path.join(root, sessionId, "store.db"));
+  db.exec("create table blobs (id text primary key, data blob); create table meta (key text primary key, value text);");
+  insertBlob(db, userId, Uint8Array.from(str(1, "prefix <user_query>Только вопрос</user_query> suffix")));
+  insertBlob(db, agentTurnId, Uint8Array.from(bytes(1, [...userId])));
+  insertBlob(db, turnId, Uint8Array.from(bytes(1, [...agentTurnId])));
+  insertBlob(db, rootId, Uint8Array.from(bytes(8, [...turnId])));
+  const meta = JSON.stringify({ agentId: sessionId, latestRootBlobId: Buffer.from(rootId).toString("hex") });
+  db.prepare("insert into meta values (?, ?)").run("0", Buffer.from(meta).toString("hex"));
+  db.close();
+
+  const transcript = readCursorSessionTranscript(sessionId, root);
+  assert.equal(transcript?.lines[0]?.text, "Только вопрос");
   fs.rmSync(root, { recursive: true, force: true });
 });
 

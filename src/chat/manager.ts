@@ -8,7 +8,12 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { AcpClient } from "../acp/client";
 import { cidFilePath, stopContainer } from "../acp/containers";
-import { cursorStoreExists, readCursorContext, readCursorProjectPaths } from "../acp/cursorStore";
+import {
+  cursorStoreExists,
+  readCursorContext,
+  readCursorProjectPaths,
+  readCursorSessionTranscript,
+} from "../acp/cursorStore";
 import {
   expandVars,
   isInsideWorkspace,
@@ -183,6 +188,10 @@ interface ChatRuntime {
 interface ChatEntry {
   chat: StoredChat;
   runtime: ChatRuntime;
+}
+
+interface LocalSessionHistory {
+  partial: boolean;
 }
 
 interface ToolCallUpdate {
@@ -369,11 +378,10 @@ export class ChatManager {
     this.opts.broadcast({ type: "state", state: this.getState() });
     if (opts?.connect !== false) this.warmup(chat.id);
     else if (sessionId) {
-      this.addNotice(
-        this.entries.get(chat.id)!.chat,
-        "Сессия привязана. Нажмите «Переподключить», чтобы загрузить историю у агента.",
-        "info",
-      );
+      const newEntry = this.entries.get(chat.id)!;
+      const loaded = await this.loadLocalSessionHistory(newEntry, sessionId);
+      this.addNotice(newEntry.chat, this.sessionHistoryNotice(loaded), "info");
+      this.opts.broadcast({ type: "state", state: this.getState() });
     }
     return chat.id;
   }
@@ -2177,19 +2185,73 @@ export class ChatManager {
     await this.killRuntime(entry);
     entry.chat.sessionId = sessionId;
     this.rememberSession(sessionId);
-    entry.chat.items = [];
     entry.chat.usage = undefined;
     entry.runtime.agentUsage = false;
     entry.runtime.status = "idle";
     entry.runtime.error = undefined;
     entry.runtime.awaitingAgent = true;
+    const loaded = await this.loadLocalSessionHistory(entry, sessionId);
+    if (!loaded) {
+      entry.chat.items = [];
+    }
     this.scheduleSave(entry);
     this.opts.broadcast({ type: "state", state: this.getState() });
-    this.addNotice(
-      entry.chat,
-      "Сессия привязана. Нажмите «Переподключить», чтобы загрузить историю у агента.",
-      "info",
+    this.addNotice(entry.chat, this.sessionHistoryNotice(loaded), "info");
+  }
+
+  private sessionHistoryNotice(loaded: LocalSessionHistory | false): string {
+    if (!loaded) {
+      return "Сессия привязана. Нажмите «Переподключить», чтобы загрузить историю у агента.";
+    }
+    const base = "История загружена для просмотра. Нажмите «Переподключить», чтобы продолжить диалог.";
+    if (loaded.partial) {
+      return base + " Показаны только сообщения пользователя и ассистента.";
+    }
+    return base;
+  }
+
+  private cloneChatItems(items: ChatItem[]): ChatItem[] {
+    return JSON.parse(JSON.stringify(items)) as ChatItem[];
+  }
+
+  private async loadLocalSessionHistory(entry: ChatEntry, sessionId: string): Promise<LocalSessionHistory | false> {
+    let best: StoredChat | null = null;
+    for (const other of this.entries.values()) {
+      if (other.chat.id === entry.chat.id) continue;
+      if (other.chat.sessionId !== sessionId || other.chat.items.length === 0) continue;
+      if (!best || other.chat.items.length > best.items.length) best = other.chat;
+    }
+    if (!best) best = await this.opts.store.findBySessionId(sessionId);
+
+    if (best) {
+      entry.chat.items = this.cloneChatItems(best.items);
+      entry.chat.title = best.title;
+      entry.chat.usage = best.usage;
+      this.failStaleTools(entry.chat);
+      const firstUser = entry.chat.items.find((item) => item.kind === "user");
+      if (firstUser && firstUser.kind === "user" && (entry.chat.title === "New chat" || !entry.chat.title.trim())) {
+        entry.chat.title = titleFromText(firstUser.text);
+      }
+      this.scheduleSave(entry);
+      return { partial: false };
+    }
+
+    const transcript = readCursorSessionTranscript(sessionId);
+    if (!transcript || transcript.lines.length === 0) return false;
+
+    entry.chat.items = transcript.lines.map((line) =>
+      line.role === "user"
+        ? { kind: "user", id: randomUUID(), text: line.text, context: [] }
+        : { kind: "assistant", id: randomUUID(), text: line.text },
     );
+    if (transcript.title) entry.chat.title = transcript.title;
+    else {
+      const firstUser = transcript.lines.find((line) => line.role === "user");
+      if (firstUser) entry.chat.title = titleFromText(firstUser.text);
+    }
+    this.refreshCursorUsage(entry);
+    this.scheduleSave(entry);
+    return { partial: transcript.partial };
   }
 
   private handleQuestion(entry: ChatEntry, pending: PendingQuestion): Promise<QuestionAnswer> {

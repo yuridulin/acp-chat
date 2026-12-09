@@ -226,3 +226,210 @@ function lastString(fields: ProtoField[], no: number): string | undefined {
   const bytes = lastBytes(fields, no);
   return bytes ? Buffer.from(bytes).toString("utf8") : undefined;
 }
+
+function allBytes(fields: ProtoField[], no: number): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (const field of fields) {
+    if (field.no === no && field.bytes) out.push(field.bytes);
+  }
+  return out;
+}
+
+function bytesFields(fields: ProtoField[], no: number): Uint8Array[] {
+  return allBytes(fields, no).filter((value) => value.length === 32);
+}
+
+function firstString(fields: ProtoField[], no: number): string | undefined {
+  for (const field of fields) {
+    if (field.no === no && field.bytes) {
+      const text = Buffer.from(field.bytes).toString("utf8");
+      if (text) return text;
+    }
+  }
+  return undefined;
+}
+
+function bytesToHex(data: Uint8Array): string {
+  return Buffer.from(data).toString("hex");
+}
+
+function stripUserQueryTags(text: string): string {
+  const open = text.indexOf("<user_query>");
+  const close = text.indexOf("</user_query>");
+  if (open >= 0 && close > open) return text.slice(open + "<user_query>".length, close).trim();
+  return text;
+}
+
+export interface CursorSessionTranscriptLine {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface CursorSessionTranscript {
+  title?: string;
+  lines: CursorSessionTranscriptLine[];
+  /** Tool calls, thinking, or shell turns were skipped. */
+  partial: boolean;
+}
+
+function readMetaJson(sessionId: string, root: string): Record<string, unknown> | undefined {
+  try {
+    const sidecar = path.join(root, sessionId, "meta.json");
+    if (!fs.existsSync(sidecar)) return undefined;
+    const parsed: unknown = JSON.parse(fs.readFileSync(sidecar, "utf8"));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function metaRootBlobId(db: SqliteDatabase): string | undefined {
+  const rows = db.prepare("select value from meta").all();
+  return latestRootBlobId(rows);
+}
+
+function metaTitle(db: SqliteDatabase): string | undefined {
+  const rows = db.prepare("select value from meta").all();
+  for (const row of rows) {
+    const value = (row as { value?: unknown } | null)?.value;
+    if (typeof value !== "string") continue;
+    const text = /^[0-9a-f]+$/i.test(value) && value.length % 2 === 0 ? Buffer.from(value, "hex").toString("utf8") : value;
+    try {
+      const meta = JSON.parse(text) as { name?: unknown };
+      if (typeof meta.name === "string" && meta.name.trim()) return meta.name.trim();
+    } catch {
+      // not JSON
+    }
+  }
+  return undefined;
+}
+
+/** User/assistant text from a Cursor ACP session store for offline reading. */
+export function readCursorSessionTranscript(
+  sessionId: string,
+  root = defaultCursorStoreRoot(),
+): CursorSessionTranscript | undefined {
+  if (!cursorStoreExists(sessionId, root)) return undefined;
+  const mod = loadSqlite();
+  if (!mod) return undefined;
+  let db: SqliteDatabase | undefined;
+  try {
+    db = new mod.DatabaseSync(path.join(root, sessionId, "store.db"), { readOnly: true });
+    const blob = (hexId: string): Uint8Array | undefined => {
+      try {
+        const row = db!.prepare("select data from blobs where id = ?").get(hexId.toLowerCase()) as
+          | { data?: unknown }
+          | undefined;
+        return row?.data instanceof Uint8Array ? row.data : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const rootId = metaRootBlobId(db);
+    const title = metaTitle(db) ?? (() => {
+      const sidecar = readMetaJson(sessionId, root);
+      return typeof sidecar?.title === "string" && sidecar.title.trim() ? sidecar.title.trim() : undefined;
+    })();
+    if (!rootId) return undefined;
+    const rootData = blob(rootId);
+    if (!rootData) return undefined;
+    const rootFields = decodeFields(rootData);
+    if (!rootFields) return undefined;
+
+    const lines: CursorSessionTranscriptLine[] = [];
+    let partial = false;
+    for (const turnId of bytesFields(rootFields, 8)) {
+      const turnHex = bytesToHex(turnId);
+      const turnData = blob(turnHex);
+      if (!turnData) {
+        partial = true;
+        continue;
+      }
+      const turnFields = decodeFields(turnData);
+      if (!turnFields) {
+        partial = true;
+        continue;
+      }
+      const agentTurns = bytesFields(turnFields, 1);
+      const shellTurns = bytesFields(turnFields, 2);
+      if (agentTurns.length + shellTurns.length !== 1) {
+        partial = true;
+        continue;
+      }
+      if (shellTurns.length === 1) {
+        partial = true;
+        continue;
+      }
+      const agentTurnData = blob(bytesToHex(agentTurns[0]));
+      if (!agentTurnData) {
+        partial = true;
+        continue;
+      }
+      const agentTurn = decodeFields(agentTurnData);
+      if (!agentTurn) {
+        partial = true;
+        continue;
+      }
+      const userRefs = bytesFields(agentTurn, 1);
+      if (userRefs.length !== 1) {
+        partial = true;
+        continue;
+      }
+      const userData = blob(bytesToHex(userRefs[0]));
+      const userFields = userData ? decodeFields(userData) : undefined;
+      const userText = userFields ? stripUserQueryTags(firstString(userFields, 1) ?? "") : "";
+      if (!userText) {
+        partial = true;
+        continue;
+      }
+      lines.push({ role: "user", text: userText });
+
+      for (const stepId of bytesFields(agentTurn, 2)) {
+        const stepData = blob(bytesToHex(stepId));
+        if (!stepData) {
+          partial = true;
+          continue;
+        }
+        const stepFields = decodeFields(stepData);
+        if (!stepFields) {
+          partial = true;
+          continue;
+        }
+        const variants = [1, 2, 3].filter((no) => bytesFields(stepFields, no).length > 0);
+        if (variants.length !== 1) {
+          partial = true;
+          continue;
+        }
+        if (variants[0] === 2 || variants[0] === 3) {
+          partial = true;
+          continue;
+        }
+        const assistantRefs = bytesFields(stepFields, 1);
+        if (assistantRefs.length !== 1) {
+          partial = true;
+          continue;
+        }
+        const assistantData = blob(bytesToHex(assistantRefs[0]));
+        const assistantFields = assistantData ? decodeFields(assistantData) : undefined;
+        const assistantText = assistantFields ? firstString(assistantFields, 1) ?? "" : "";
+        if (!assistantText) {
+          partial = true;
+          continue;
+        }
+        lines.push({ role: "assistant", text: assistantText });
+      }
+    }
+    if (lines.length === 0) return undefined;
+    return { title, lines, partial };
+  } catch {
+    return undefined;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+  }
+}

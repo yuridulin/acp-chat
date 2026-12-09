@@ -113,6 +113,17 @@ export class ChatStore {
     }
   }
 
+  /** Latest saved chat linked to this ACP session id, if any. */
+  async findBySessionId(sessionId: string): Promise<StoredChat | null> {
+    let best: StoredChat | null = null;
+    for (const entry of await this.list()) {
+      const chat = await this.load(entry.id);
+      if (!chat || chat.sessionId !== sessionId || chat.items.length === 0) continue;
+      if (!best || chat.updatedAt > best.updatedAt) best = chat;
+    }
+    return best;
+  }
+
   async list(): Promise<{ id: string; title: string; updatedAt: number }[]> {
     let entries: import("node:fs").Dirent[];
     try {
