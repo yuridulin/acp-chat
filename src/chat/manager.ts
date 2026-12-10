@@ -63,6 +63,7 @@ import type {
 import { configToView, modesToView, modelsToView } from "../webview/protocol";
 import type { CommandView } from "../webview/protocol";
 import {
+  isActivePromptError,
   isRetriableStreamError,
   isUnsupportedMethodError,
   MAX_STREAM_RETRIES,
@@ -146,8 +147,14 @@ interface ChatRuntime {
   connecting?: boolean;
   /** Monotonic prompt generation; a response settles the turn only if it still owns it. */
   promptSeq?: number;
-  /** The agent rejected `_session/steering`; later sends go straight to the queue. */
+  /** Concurrent prompt requests still outstanding (soft steers). */
+  activePrompts?: number;
+  /** The agent refused a concurrent prompt/steering; later sends go straight to the queue. */
   steerUnsupported?: boolean;
+  /** Tool calls currently in flight; their completion is the next agent step boundary. */
+  activeToolCalls?: Set<string>;
+  /** A soft steer is waiting for the current tool step to finish. */
+  steerDispatchTimer?: ReturnType<typeof setTimeout>;
   /** Feed tool item id -> prompt generation that created it; settled with that turn. */
   toolTurns?: Map<string, number>;
   idleTimer?: ReturnType<typeof setTimeout>;
@@ -171,7 +178,8 @@ interface ChatRuntime {
   stderrTail?: string[];
   spawnError?: Error;
   exitCode?: number | null;
-  queue: { id: string; text: string; context: ContextItem[] }[];
+  /** Queued messages; `steer` items wait for the next agent step instead of the turn end. */
+  queue: { id: string; text: string; context: ContextItem[]; steer?: boolean }[];
   /** The agent reports usage itself, so the Cursor CLI store is not consulted. */
   agentUsage?: boolean;
   usageTimer?: ReturnType<typeof setTimeout>;
@@ -227,6 +235,10 @@ const SAVE_DEBOUNCE_MS = 500;
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isSettledToolStatus(status: string | undefined): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
 }
 
 function stringifyValue(value: unknown): string {
@@ -332,7 +344,7 @@ export class ChatManager {
       models: modelsToView(runtime.models),
       currentModelId: runtime.currentModelId ?? chat.model ?? null,
       permissionMode: this.opts.settings().permissionMode,
-      queue: runtime.queue.map((q) => ({ id: q.id, text: q.text, context: q.context })),
+      queue: runtime.queue.map((q) => ({ id: q.id, text: q.text, context: q.context, steer: q.steer })),
       commands: commandsToView(runtime.commands),
       modes: modeOptions(runtime),
       currentModeId: runtime.modes?.currentModeId ?? null,
@@ -357,7 +369,9 @@ export class ChatManager {
   }
 
   private steeringSupported(runtime: ChatRuntime): boolean {
-    return runtime.steerUnsupported !== true && runtime.session?.steeringSupported === true;
+    // The extension steers natively; other connected agents get a concurrent
+    // prompt at the next step boundary until one explicitly refuses.
+    return runtime.steerUnsupported !== true && this.agentConnected(runtime);
   }
 
   private workspaceRoots(): string[] {
@@ -482,17 +496,17 @@ export class ChatManager {
   }
 
   /**
-   * Sends a user message. While a turn is already running, the message is
-   * queued unless the caller explicitly asks to steer it. Steering uses the
-   * ACP `_session/steering` extension, which injects the message into the
-   * live turn; agents that do not advertise it still get the message queued,
-   * so sending never cancels the running turn.
+   * Sends a user message. While a turn is already running, `steer` messages
+   * wait for the current agent step to finish. Agents with `_session/steering`
+   * take them through that extension; the rest get a concurrent prompt at the
+   * next step boundary (Cursor soft steer). `queue` messages wait for the whole
+   * turn to end. `immediate` is the explicit "Сейчас" action.
    */
   async send(
     id: string,
     text: string,
     context: ContextItem[],
-    opts: { mode?: SendMode; frozenContext?: boolean } = {},
+    opts: { mode?: SendMode; frozenContext?: boolean; immediate?: boolean; force?: boolean } = {},
   ): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry || !text.trim()) return;
@@ -502,21 +516,27 @@ export class ChatManager {
       chat.historySessionId = undefined;
       this.broadcastStatus(id);
     }
-    const mode = opts.mode ?? "queue";
+    const mode = opts.mode ?? "steer";
     const running = runtime.status === "running" && !runtime.connecting;
-    const canSteer =
-      running &&
-      mode === "steer" &&
-      runtime.steerUnsupported !== true &&
-      this.agentConnected(runtime) &&
-      runtime.session?.steeringSupported === true &&
-      runtime.pendingQuestions.size === 0 &&
-      runtime.pendingPermissions.size === 0;
-    if (runtime.connecting || (running && !canSteer)) {
-      // Queue: the agent is still connecting, a question/permission is open,
-      // the user asked for a sequential message, or this agent cannot steer.
+    const noCards = runtime.pendingQuestions.size === 0 && runtime.pendingPermissions.size === 0;
+    const extensionSteer =
+      running && mode === "steer" && runtime.steerUnsupported !== true &&
+      this.agentConnected(runtime) && runtime.session?.steeringSupported === true && noCards;
+    // Cursor has no steering extension: a concurrent prompt is its soft steer.
+    // Send it only on an explicit action or a step boundary, never mid-step.
+    const softSteer =
+      running && mode === "steer" && opts.immediate === true && !extensionSteer &&
+      runtime.steerUnsupported !== true && this.agentConnected(runtime) && noCards;
+    if (runtime.connecting || (running && !extensionSteer && !softSteer)) {
+      // Queue: still connecting, a card is open, a sequential message, or the
+      // message waits for the next step boundary (steer) / turn end (queue).
       const queuedContext = opts.frozenContext || context.length > 0 ? context : chat.context;
-      runtime.queue.push({ id: randomUUID(), text, context: queuedContext.map((c) => ({ ...c })) });
+      runtime.queue.push({
+        id: randomUUID(),
+        text,
+        context: queuedContext.map((c) => ({ ...c })),
+        steer: mode === "steer" && runtime.steerUnsupported !== true,
+      });
       chat.context = [];
       this.broadcastQueue(id);
       this.opts.broadcast({ type: "context", chatId: id, context: [] });
@@ -582,7 +602,7 @@ export class ChatManager {
       }
     }
 
-    if (canSteer && session) {
+    if (extensionSteer && session) {
       // The live prompt keeps ownership of the turn; this message is injected
       // into it without a second session/prompt that agents treat as a cancel.
       runtime.currentAssistantId = null;
@@ -613,6 +633,7 @@ export class ChatManager {
     const previousSeq = runtime.promptSeq ?? 0;
     const turn = (runtime.promptSeq = previousSeq + 1);
     if (!wasRunning) runtime.turnStartedAt = Date.now();
+    if (softSteer) runtime.activePrompts = (runtime.activePrompts ?? 0) + 1;
     if (!wasRunning) {
       runtime.status = "running";
       runtime.error = undefined;
@@ -626,6 +647,10 @@ export class ChatManager {
     runtime.planItemId = null;
     this.scheduleSave(entry);
 
+    const settlePrompt = (): void => {
+      if (!softSteer) return;
+      runtime.activePrompts = Math.max(0, (runtime.activePrompts ?? 1) - 1);
+    };
     const blocks = this.buildPrompt(chat, text, usedContext);
     const continueBlocks: ContentBlock[] = [{ type: "text", text: STREAM_CONTINUE_TEXT }];
     let streamRetries = 0;
@@ -656,13 +681,15 @@ export class ChatManager {
         logger.info("Retriable stream error; continuing the turn");
         promptBlocks = continueBlocks;
       }
+      settlePrompt();
       if (this.entries.get(id) !== entry) return;
-      // A reconnect/kill invalidated this prompt; its turn is already settled.
+      // A newer steer owns the merged turn; a reconnect/kill settles this one.
       if (runtime.promptSeq !== turn) {
         this.failTurnTools(entry, turn);
         return;
       }
       this.failTurnTools(entry, turn);
+      runtime.activeToolCalls?.clear();
       this.addSpent(entry, response?.usage);
       this.attachTurnStats(entry, response?.usage);
       this.refreshCursorUsage(entry);
@@ -673,12 +700,53 @@ export class ChatManager {
       this.resetIdleTimer(entry);
       this.processQueue(id);
     } catch (err) {
+      settlePrompt();
       if (this.entries.get(id) !== entry) return;
       if (runtime.promptSeq !== turn) {
         this.failTurnTools(entry, turn);
         return;
       }
       this.failTurnTools(entry, turn);
+      if (softSteer && !isAuthError(err)) {
+        // A concurrent prompt is an optimistic soft steer: any refusal gets the
+        // message back to the queue without touching the still-running turn or
+        // marking the session itself as broken.
+        runtime.steerUnsupported = true;
+        runtime.promptSeq = previousSeq;
+        chat.items = chat.items.filter((item) => item.id !== userItem.id);
+        this.opts.broadcast({ type: "itemRemoved", chatId: id, id: userItem.id });
+        runtime.queue.unshift({
+          id: randomUUID(),
+          text,
+          context: usedContext.map((c) => ({ ...c })),
+          steer: false,
+        });
+        for (const queued of runtime.queue) queued.steer = false;
+        this.broadcastQueue(id);
+        this.addNotice(
+          chat,
+          isActivePromptError(err)
+            ? "Агент не принимает сообщение в текущий шаг — оно отправится после завершения хода."
+            : "Не удалось передать сообщение в текущий шаг — оно отправится после завершения хода.",
+          "info",
+        );
+        this.broadcastStatus(id);
+        if (opts.force) {
+          // "Сейчас" stays a force action even when the agent refuses a
+          // concurrent prompt: stop the turn and send the queued message next.
+          void this.cancel(id, { restoreDraft: false });
+        }
+        if ((runtime.activePrompts ?? 0) === 0) {
+          runtime.status = "idle";
+          runtime.error = undefined;
+          this.broadcastStatus(id);
+          await this.flushSave(entry);
+          this.resetIdleTimer(entry);
+          this.processQueue(id);
+        }
+        return;
+      }
+      runtime.activeToolCalls?.clear();
       if (isAuthError(err)) {
         runtime.status = "idle";
         runtime.error = undefined;
@@ -712,7 +780,11 @@ export class ChatManager {
       id: randomUUID(),
       text: userItem.text,
       context: context.map((c) => ({ ...c })),
+      steer: false,
     });
+    if (reason === "unsupported") {
+      for (const queued of runtime.queue) queued.steer = false;
+    }
     this.broadcastQueue(chat.id);
     this.addNotice(
       chat,
@@ -751,7 +823,15 @@ export class ChatManager {
       if (this.entries.get(id) !== entry) return;
       if (runtime.status !== "running") return;
       logger.info("Cancel timed out; stopping the agent process");
-      void this.killRuntime(entry);
+      void this.killRuntime(entry).then(() => {
+        if (this.entries.get(id) !== entry) return;
+        // The agent never acknowledged the cancel: settle the turn here so the
+        // queue is not stuck behind a dead prompt.
+        runtime.status = "idle";
+        runtime.error = undefined;
+        this.broadcastStatus(id);
+        this.processQueue(id);
+      });
     }, 2000);
   }
 
@@ -775,6 +855,7 @@ export class ChatManager {
       return;
     }
     this.addNotice(entry.chat, "Подключено: " + this.resolveAgent(entry.chat).name, "info");
+    this.processQueue(id);
   }
 
   async setAgent(id: string, agentId: string): Promise<void> {
@@ -958,7 +1039,7 @@ export class ChatManager {
     this.opts.broadcast({
       type: "queue",
       chatId,
-      queue: entry.runtime.queue.map((q) => ({ id: q.id, text: q.text, context: q.context })),
+      queue: entry.runtime.queue.map((q) => ({ id: q.id, text: q.text, context: q.context, steer: q.steer })),
     });
   }
 
@@ -969,7 +1050,7 @@ export class ChatManager {
     this.broadcastQueue(id);
   }
 
-  /** "Сейчас": steer a queued message into the running turn, or start it now. */
+  /** "Сейчас": deliver a queued message now (steer if the agent is running). */
   steerQueueItem(id: string, queueId: string): void {
     const entry = this.entries.get(id);
     if (!entry) return;
@@ -978,29 +1059,28 @@ export class ChatManager {
     if (index < 0) return;
     const [item] = runtime.queue.splice(index, 1);
     const running = runtime.status === "running" && !runtime.connecting;
-    const canSteer =
-      running &&
-      runtime.steerUnsupported !== true &&
-      this.agentConnected(runtime) &&
-      runtime.session?.steeringSupported === true &&
-      runtime.pendingQuestions.size === 0 &&
-      runtime.pendingPermissions.size === 0;
-    if (runtime.connecting || (running && runtime.pendingQuestions.size > 0) || (running && runtime.pendingPermissions.size > 0)) {
+    if (runtime.connecting || (running && (runtime.pendingQuestions.size > 0 || runtime.pendingPermissions.size > 0))) {
       // Still connecting or blocked on a card: keep it at the head.
       runtime.queue.unshift(item);
       this.broadcastQueue(id);
       return;
     }
-    if (running && !canSteer) {
-      // A second session/prompt would cancel the live turn; the message waits.
+    if (running && runtime.steerUnsupported === true) {
+      // This agent cannot take a concurrent prompt: the only way "now" is to
+      // stop the live turn and let the queue send this message next.
+      item.steer = false;
+      for (const queued of runtime.queue) queued.steer = false;
       runtime.queue.unshift(item);
       this.broadcastQueue(id);
-      this.addNotice(entry.chat, "Агент не поддерживает steering — сообщение отправится после текущего хода.", "info");
+      this.addNotice(entry.chat, "Останавливаю текущий ход, чтобы отправить сообщение.", "info");
+      void this.cancel(id, { restoreDraft: false });
       return;
     }
     this.broadcastQueue(id);
     void this.send(id, item.text, item.context, {
-      mode: canSteer ? "steer" : "queue",
+      mode: running ? "steer" : "queue",
+      immediate: true,
+      force: true,
       frozenContext: true,
     });
   }
@@ -1035,6 +1115,37 @@ export class ChatManager {
     const next = entry.runtime.queue.shift();
     this.broadcastQueue(id);
     if (next) void this.send(id, next.text, next.context, { frozenContext: true });
+  }
+
+  /**
+   * A tool call settled: this is the point where the agent's next step starts.
+   * Steer messages waiting in the queue are injected into that boundary (one
+   * per step) instead of waiting for the whole turn to end.
+   */
+  private scheduleSteerAfterStep(entry: ChatEntry): void {
+    const { runtime } = entry;
+    if (runtime.status !== "running" || runtime.connecting) return;
+    if ((runtime.activeToolCalls?.size ?? 0) > 0) return;
+    if (runtime.steerUnsupported === true) return;
+    if (!runtime.queue.some((item) => item.steer === true)) return;
+    if (runtime.pendingQuestions.size > 0 || runtime.pendingPermissions.size > 0) return;
+    if (runtime.steerDispatchTimer) return;
+    runtime.steerDispatchTimer = setTimeout(() => {
+      runtime.steerDispatchTimer = undefined;
+      if (this.entries.get(entry.chat.id) !== entry) return;
+      if (runtime.status !== "running" || runtime.connecting) return;
+      if ((runtime.activeToolCalls?.size ?? 0) > 0) return;
+      if (runtime.steerUnsupported === true) return;
+      const index = runtime.queue.findIndex((item) => item.steer === true);
+      if (index < 0) return;
+      const [item] = runtime.queue.splice(index, 1);
+      this.broadcastQueue(entry.chat.id);
+      void this.send(entry.chat.id, item.text, item.context, {
+        mode: "steer",
+        immediate: true,
+        frozenContext: true,
+      });
+    }, 0);
   }
 
   async openFile(rawPath: string, line?: number): Promise<void> {
@@ -1133,6 +1244,8 @@ export class ChatManager {
       runtime: {
         status: "idle",
         promptSeq: 0,
+        activePrompts: 0,
+        activeToolCalls: new Set(),
         toolTurns: new Map(),
         pendingQuestions: new Map(),
         pendingPermissions: new Map(),
@@ -1169,6 +1282,7 @@ export class ChatManager {
 
   private failAllRunningTools(entry: ChatEntry): void {
     entry.runtime.toolTurns?.clear();
+    entry.runtime.activeToolCalls?.clear();
     let changed = false;
     for (const item of entry.chat.items) {
       if (item.kind !== "tool" || (item.status !== "pending" && item.status !== "in_progress")) continue;
@@ -1312,6 +1426,8 @@ export class ChatManager {
     runtime.status = "starting";
     runtime.error = undefined;
     runtime.steerUnsupported = false;
+    runtime.activePrompts = 0;
+    runtime.activeToolCalls = new Set();
     runtime.stderrTail = [];
     runtime.spawnError = undefined;
     runtime.exitCode = undefined;
@@ -1502,6 +1618,8 @@ export class ChatManager {
   /** Pending prompt responses no longer own the run after the session is gone. */
   private invalidatePrompts(runtime: ChatRuntime): void {
     runtime.promptSeq = (runtime.promptSeq ?? 0) + 1;
+    runtime.activePrompts = 0;
+    runtime.activeToolCalls?.clear();
   }
 
   private async killRuntime(entry: ChatEntry): Promise<void> {
@@ -1635,6 +1753,10 @@ export class ChatManager {
       clearTimeout(runtime.usageTimer);
       runtime.usageTimer = undefined;
     }
+    if (runtime.steerDispatchTimer) {
+      clearTimeout(runtime.steerDispatchTimer);
+      runtime.steerDispatchTimer = undefined;
+    }
   }
 
   // ---- streaming updates ----
@@ -1766,6 +1888,11 @@ export class ChatManager {
         runtime.currentAssistantId = null;
         chat.items.push(item);
         runtime.toolTurns?.set(item.id, runtime.promptSeq ?? 0);
+        if (!isSettledToolStatus(item.status)) {
+          runtime.activeToolCalls?.add(item.toolCallId);
+        } else if ((runtime.activeToolCalls?.size ?? 0) === 0) {
+          this.scheduleSteerAfterStep(entry);
+        }
         this.opts.broadcast({ type: "itemAdded", chatId: chat.id, item });
         this.scheduleSave(entry);
         return;
@@ -1825,10 +1952,17 @@ export class ChatManager {
           item.rawOutput = output;
           patch.rawOutput = output;
         }
-        if (call.status === "completed" || call.status === "failed") runtime.toolTurns?.delete(item.id);
+        const settled = isSettledToolStatus(call.status);
+        if (settled) {
+          runtime.toolTurns?.delete(item.id);
+          runtime.activeToolCalls?.delete(item.toolCallId);
+          if ((runtime.activeToolCalls?.size ?? 0) === 0) this.scheduleSteerAfterStep(entry);
+        } else if (call.status !== undefined) {
+          runtime.activeToolCalls?.add(item.toolCallId);
+        }
         this.opts.broadcast({ type: "itemPatched", chatId: chat.id, id: item.id, patch });
         this.scheduleSave(entry);
-        if (call.status === "completed" || call.status === "failed") this.scheduleCursorUsage(entry);
+        if (settled) this.scheduleCursorUsage(entry);
         return;
       }
       case "plan": {

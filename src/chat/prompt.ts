@@ -41,3 +41,11 @@ export function isUnsupportedMethodError(err: unknown): boolean {
   const message = errorDetail(err);
   return /method\s+not\s+found|unknown\s+method|not\s+supported|unsupported/i.test(message);
 }
+
+/** The agent refused a concurrent `session/prompt` because the turn already owns one. */
+export function isActivePromptError(err: unknown): boolean {
+  const message = errorDetail(err);
+  return /\b(?:session\s+)?already\s+has\s+(?:an?\s+)?active\s+(?:acp\s+)?prompt\b|\bprompt\s+(?:is\s+)?already\s+(?:in\s+progress|running|active)\b|\bactive\s+(?:acp\s+)?prompt\s+(?:already|in\s+progress|running)\b/i.test(
+    message,
+  );
+}

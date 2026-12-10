@@ -193,7 +193,7 @@ set "CURSOR_MDM_SIGN_IN_POLICY_JSON={}"
 - Кнопки «+ File», «+ Selection», «+ Problem».
 - Выбор модели и config options — только из данных агента.
 - Черновик сохраняется на вкладку и не теряется при смене модели, настроек или перезагрузке окна.
-- Пока агент работает, `Enter` ставит сообщение в очередь: оно отправится после завершения текущего хода и никогда не прерывает его. `Ctrl+Enter` (`Cmd+Enter` на macOS) — явный steering в текущий ход через расширение `_session/steering`; сообщение вливается в живой ход без второго `session/prompt`. Steering доступен только если агент объявил расширение в `initialize` (`_meta.steering.supported`), иначе сообщение всё равно встаёт в очередь. Пока агент подключается, сообщения тоже встают в очередь.
+- Пока агент работает, `Enter` отправляет сообщение в текущий ход на ближайшей границе шага: если агент объявил `_session/steering` — через это расширение, иначе (Cursor) — конкурентным `session/prompt` сразу после завершения текущего tool-шага. Текущий шаг не обрывается, а ждать финального ответа всего прогона не нужно. `Ctrl+Enter` (`Cmd+Enter` на macOS) ставит сообщение в очередь до конца всего хода. Если агент не принимает конкурентный prompt, сообщение остаётся в очереди и уходит после завершения хода. Пока агент подключается, сообщения тоже встают в очередь.
 - Кольцо заполненности контекста рядом с кнопкой отправки; по клику — сколько токенов в контексте и из чего он состоит, сколько потрачено за чат (вход, выход, кэш), стоимость и число сжатий. Данные — из `usage_update` и `usage` в ответе на `session/prompt` (OpenCode). Cursor CLI их не присылает, поэтому для него объём и структура контекста читаются из его локальной сессии `~/.cursor/acp-sessions/<sessionId>/store.db` (только нативный CLI; расход токенов Cursor не сообщает).
 
 ### Табы
@@ -225,7 +225,7 @@ set "CURSOR_MDM_SIGN_IN_POLICY_JSON={}"
 Ядро клиента — стандартный ACP v1:
 
 - `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`;
-- `_session/steering` — pre-standard расширение для сообщения в текущий ход; включается, если агент объявил `_meta.steering.supported`;
+- `_session/steering` — pre-standard расширение для сообщения в текущий ход; включается, если агент объявил `_meta.steering.supported`; иначе используется soft steer конкурентным prompt на границе шага;
 - `session/update` (текст, thinking, tool calls, plan);
 - `session/request_permission`;
 - `configOptions` и выбор модели из ответа агента;
@@ -269,7 +269,7 @@ Cursor-специфичные методы — опциональный слой
 - Если load не удался — notice и новая сессия; чат не ломается.
 - При ошибке авторизации — terminal-метод с кнопкой «Open Login Terminal» или `authenticate` для agent-метода. Если способов нет — notice «Authentication required» и предложение reconnect. Циклов retry нет.
 - `session/prompt` с content blocks: текст, цитаты выделения/проблемы, `resource_link` для файлов и папок.
-- `_session/steering` (pre-standard расширение) с `_meta.steering.idleBehavior = "promptRequired"` — сообщение в текущий ход без второго `session/prompt`. Если агент не рекламирует расширение, сообщение остаётся в очереди; `promptRequired`/`failed` возвращают его в голову очереди.
+- `_session/steering` (pre-standard расширение) с `_meta.steering.idleBehavior = "promptRequired"` — сообщение в текущий ход без второго `session/prompt`. Если агент не рекламирует расширение, клиент ждёт завершения текущего tool-шага и отправляет конкурентный `session/prompt` (soft steer Cursor); отказ агента возвращает сообщение в очередь. `promptRequired`/`failed` расширения возвращают его в голову очереди.
 - `session/cancel`; через 2 секунды, если прогон не завершился, процесс убивается.
 - Config options: выбранные значения сохраняются на вкладку и отправляются через `session/set_config_option`.
 - Модели: `session/set_model`, при `-32601` — fallback на config option `model`. Список моделей — только из ответа агента, без собственного каталога.
@@ -426,7 +426,7 @@ web/
 - Markdown санитизируется; HTML из модели не исполняется.
 - Сборка — esbuild: `dist/extension.js` (Node/CJS, `vscode` external), `dist/webview.js` (browser/IIFE), `dist/webview.css` (из `web/styles.css`).
 - `npm run build`, `npm run watch`, `npm run typecheck`.
-- Тесты: `npm test` собирает `test/*.test.ts` в `out/test` и запускает `node --test`, сейчас 27 тестов. Фейковый ACP-агент — `test/fake-agent.mjs`.
+- Тесты: `npm test` собирает `test/*.test.ts` в `out/test` и запускает `node --test`, сейчас 59 тестов. Фейковый ACP-агент — `test/fake-agent.mjs`.
 - Упаковка — `vsce package --no-dependencies`; установка через VSIX. `engines.vscode` — стабильный `^1.100.0`.
 - Никаких native-модулей и обязательных runtime-зависимостей, кроме bundled JS.
 
@@ -444,7 +444,7 @@ web/
 
 - Unit- и integration-тесты: JSON-RPC framing и partial lines, path mapping (Windows/Unix, longest prefix), permission selection, store, полный цикл с фейковым агентом.
 - Фейковый ACP-агент (`test/fake-agent.mjs`) умеет: initialize, session/new, session/load с replay, prompt, thought, tool call, elicitation form, plan, permission request, auth error, crash, cancel.
-- Сейчас проходят 27 тестов: `npm test`.
+- Сейчас проходят 59 тестов: `npm test`.
 - Ручная проверка (обязательная часть приёмки):
   - OpenCode локально: `opencode acp`, логин через «Open Login Terminal», обычный прогон;
   - Cursor CLI в Docker через wrapper: `docker run --rm -i`, config volume, `NO_OPEN_BROWSER=1`;

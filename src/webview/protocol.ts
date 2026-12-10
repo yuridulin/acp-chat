@@ -18,7 +18,7 @@ export interface ContextItem {
 
 export type SendMode = "steer" | "queue";
 
-export interface QueueItemView { id: string; text: string; context: ContextItem[] }
+export interface QueueItemView { id: string; text: string; context: ContextItem[]; steer?: boolean }
 
 export interface CommandView {
   name: string;
@@ -178,7 +178,7 @@ export interface WebviewState {
   historySessionId?: string | null;
   /** Live ACP process is up and session is loaded. */
   agentConnected?: boolean;
-  /** The agent accepts `_session/steering`; Enter while running joins the live turn. */
+  /** The agent can take a message mid-turn: `_session/steering` or a soft steer at the next step. */
   steerSupported?: boolean;
   /** User must press Reconnect (bound session or process was stopped). */
   awaitingAgent?: boolean;

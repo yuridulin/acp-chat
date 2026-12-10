@@ -127,7 +127,7 @@ export function renderComposer(
   refs.textarea.placeholder =
     state.status === "running"
       ? state.steerSupported === true
-        ? "В очередь — Enter, в текущий ход — Ctrl+Enter…"
+        ? "Уйдёт в текущий ход после шага — Ctrl+Enter в очередь…"
         : "Сообщение встанет в очередь после текущего хода…"
       : state.status === "starting"
         ? "Подключение… можно уже писать задачу"
@@ -350,11 +350,10 @@ function ensure(container: HTMLElement): ComposerRefs {
 
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
     event.preventDefault();
-    // While running, Enter waits for the turn to finish. Ctrl/Cmd+Enter is the
-    // explicit mid-turn steer; the agent host falls back to the queue if it
-    // does not support `_session/steering`.
-    const steer = refs.status === "running" && (event.ctrlKey || event.metaKey);
-    doSend(refs, steer ? "steer" : "queue");
+    // While running, Enter steers at the next agent step; Ctrl/Cmd+Enter
+    // queues until the whole turn ends.
+    const queue = refs.status === "running" && (event.ctrlKey || event.metaKey);
+    doSend(refs, queue ? "queue" : "steer");
   });
 
   send.addEventListener("click", () => doSend(refs));
@@ -1528,7 +1527,7 @@ function scheduleDraft(refs: ComposerRefs): void {
   }, DRAFT_DELAY);
 }
 
-function doSend(refs: ComposerRefs, mode: SendMode = "queue"): void {
+function doSend(refs: ComposerRefs, mode: SendMode = "steer"): void {
   const text = refs.textarea.value.trim();
   if (refs.chatId === "" || text === "") return;
 
@@ -1557,7 +1556,7 @@ function syncSend(refs: ComposerRefs): void {
   refs.send.hidden = running && !hasText;
   const label = running
     ? refs.state?.steerSupported === true
-      ? "В очередь (Enter) · в текущий ход (Ctrl+Enter)"
+      ? "В текущий ход после шага (Enter) · в очередь (Ctrl+Enter)"
       : "В очередь (Enter) · после текущего хода"
     : "Отправить (Enter)";
   refs.send.title = label;
@@ -1624,6 +1623,12 @@ function renderQueue(refs: ComposerRefs): void {
       chips.textContent = queuedContext.map((c) => c.label).join(", ");
       row.append(chips);
     }
+    if (item.steer === true) {
+      const badge = element("span", "chat-queue-chips");
+      badge.textContent = "после шага";
+      badge.title = "Отправится в текущий ход, как только завершится текущий шаг агента";
+      row.append(badge);
+    }
     const edit = element("button", "chat-queue-action");
     edit.type = "button";
     edit.textContent = "Править";
@@ -1632,17 +1637,15 @@ function renderQueue(refs: ComposerRefs): void {
     remove.type = "button";
     remove.textContent = "Удалить";
     remove.addEventListener("click", () => refs.actions?.removeQueue(refs.chatId, item.id));
-    // "Сейчас" only while idle or when the agent can take a mid-turn steer:
-    // a second prompt into a live turn would cancel it.
-    if (refs.status !== "running" || refs.state?.steerSupported === true) {
-      const now = element("button", "chat-queue-action");
-      now.type = "button";
-      now.textContent = "Сейчас";
-      now.addEventListener("click", () => refs.actions?.steerQueue(refs.chatId, item.id));
-      row.append(edit, now, remove);
-    } else {
-      row.append(edit, remove);
-    }
+    const now = element("button", "chat-queue-action");
+    now.type = "button";
+    now.textContent = "Сейчас";
+    now.title =
+      refs.status === "running" && refs.state?.steerSupported !== true
+        ? "Остановить текущий ход и отправить сообщение"
+        : "Отправить в текущий ход сейчас";
+    now.addEventListener("click", () => refs.actions?.steerQueue(refs.chatId, item.id));
+    row.append(edit, now, remove);
     refs.queueHost.append(row);
   }
   const clear = element("button", "chat-queue-clear");
